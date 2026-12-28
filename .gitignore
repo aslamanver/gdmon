@@ -1,0 +1,9 @@
+credentials.json
+.drive-watch-token.json
+.drive-sync-token.json
+.drive-token-*
+/target/
+/sync-test/
+/archives/
+/state/
+.DS_Store
