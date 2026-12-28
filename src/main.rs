@@ -109,7 +109,7 @@ fn start(args: Args) -> Result<bool> {
     }
     let (credentials, token, base) = (config::credentials(), config::token(), config::state());
     for file in [&credentials, &token] {
-        if file.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&root)) {
+        if file.starts_with(&root) || file.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&root)) {
             return usage("the login files cannot be inside the synced folder, where they could be uploaded");
         }
     }

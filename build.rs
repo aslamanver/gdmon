@@ -1,5 +1,5 @@
-//! Builds the Google client from credentials.json into the app, as the default
-//! for when that file is absent. Only a scrambled copy is written, to the build
+//! Builds the Google client from credentials.json in this folder into the app, as the default
+//! for when ~/.gdrive-sync/credentials.json is absent. Only a scrambled copy is written, to the build
 //! folder. This hides it from plain view; it cannot stop a determined person.
 
 use serde_json::{json, Value};
@@ -9,9 +9,9 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    let file = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("credentials.json");
     println!("cargo:rerun-if-changed=credentials.json");
-    let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let plain = match fs::read_to_string(Path::new(&folder).join("credentials.json")) {
+    let plain = match fs::read_to_string(file) {
         Ok(text) => client(&text).expect("credentials.json is not a Google OAuth client file"),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             println!("cargo:warning=credentials.json not found: this app will have no built-in Google client");

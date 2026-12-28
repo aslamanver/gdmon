@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -76,6 +77,7 @@ fn expires_at(seconds: i64) -> String {
 
 fn save(token: &Value, path: &Path) -> Result<()> {
     let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?; // absent on the first login
     let mut file = tempfile::Builder::new().prefix(".drive-token-").tempfile_in(folder)?; // mode 0600
     file.write_all(token.to_string().as_bytes())?;
     file.persist(path).map_err(|e| e.error)?;
@@ -307,6 +309,16 @@ mod tests {
         assert_eq!(auth.token().unwrap(), "t");
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("hidden-value") && saved.contains("refresh_token"));
+    }
+
+    #[test]
+    fn the_first_login_creates_a_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("new/token.json");
+        save(&json!({}), &path).unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(path.parent().unwrap()), mode(&path)), (0o700, 0o600));
     }
 
     #[test]

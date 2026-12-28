@@ -1,9 +1,19 @@
-credentials.json
-.drive-watch-token.json
-.drive-sync-token.json
-.drive-token-*
+# Build output
 /target/
+
+# Your files, not part of the app
 /sync-test/
 /archives/
-/state/
+
+# Shortcut to ~/.gdrive-sync, where the login and sync state are kept
+/gdrive-sync
+
+# Default Google client, built into the app
+credentials.json
+
+# Logins, in case a copy ends up here
+token.json
+.drive-*token*
+
+# macOS
 .DS_Store

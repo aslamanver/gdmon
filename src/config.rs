@@ -28,10 +28,14 @@ impl Config {
     }
 }
 
-/// Where the login files and the sync state are kept: for now the project
-/// folder, fixed when the program is built. To move them, change only this.
-fn home() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+/// Where the login files and the sync state are kept, inside the user's home
+/// folder. To move them, change only this.
+const HOME: &str = ".gdrive-sync";
+
+/// The home folder (~) is looked up when the app runs, so that no user name is
+/// built into it.
+fn home() -> PathBuf {
+    std::env::home_dir().filter(|h| h.is_absolute()).expect("this user has no home folder").join(HOME)
 }
 
 /// Google OAuth client file. If it is absent, the app uses its built-in client.
@@ -41,7 +45,7 @@ pub fn credentials() -> PathBuf {
 
 /// Saved Google login.
 pub fn token() -> PathBuf {
-    home().join(".drive-sync-token.json")
+    home().join("token.json")
 }
 
 /// Sync state and recovery copies.
