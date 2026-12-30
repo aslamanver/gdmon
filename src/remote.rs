@@ -12,8 +12,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
-/// A page of the change feed takes about half a second.
-const LONGEST_FEED: usize = 10;
+/// How long it takes to read a page of the change feed, which holds up to 50 changes.
+const PAGE: Duration = Duration::from_millis(700);
+/// How long it takes to list a folder that is within others, if many are listed at once.
+const LIST: Duration = Duration::from_millis(7);
 /// How many missing files to ask about at the same time.
 const LOOK_AT_ONCE: usize = 32;
 
@@ -289,8 +291,10 @@ impl Reading {
 
     /// Read on to the end: a page may be out of date by now, but then the newer
     /// state follows later in the feed. `follow`: also after reading the whole
-    /// folder, because that took a while.
+    /// folder, because that took a while. But not for long: while Drive reports a large
+    /// deletion there is always more, and what was read is of use now.
     fn go_on(&mut self, drive: &dyn Drive, root: &str, parallel: usize, most: usize, follow: bool) -> Result<()> {
+        let mut followed = 0;
         loop {
             check_stop()?;
             // Drive reports every item of a trashed folder, a few at a time.
@@ -305,6 +309,12 @@ impl Reading {
                     return Ok(());
                 }
             }
+            if self.listed.is_some() {
+                if followed == most {
+                    return Ok(());
+                }
+                followed += 1;
+            }
             if !self.page(drive)? {
                 return Ok(());
             }
@@ -315,7 +325,7 @@ impl Reading {
 fn check_root(drive: &dyn Drive, id: &str) -> Result<()> {
     match drive.get(id)? {
         Some(root) if !root.trashed && root.is_folder() => Ok(()),
-        _ => Err(Error::fatal("The Drive folder is missing, in the trash, or not a folder")),
+        _ => Err(Error::fatal("The Drive folder is missing, in the trash, or not a folder.\nRun gdmon --setup to choose another one.")),
     }
 }
 
@@ -347,8 +357,10 @@ pub struct Remote {
     pub root_id: String,
     nodes: BTreeMap<String, Meta>,
     /// Pages of the change feed to read, one after another, before listing the
-    /// folder again instead.
-    pub longest_feed: usize,
+    /// folder again instead. None: as many as are quicker than that.
+    pub longest_feed: Option<usize>,
+    /// How long it takes to list the whole folder.
+    listing: Duration,
     /// Pages of the change feed that were read during transfers, not yet used.
     ahead: Vec<Changes>,
     /// How many requests to send at the same time while listing folders.
@@ -381,7 +393,7 @@ impl Remote {
         Remote {
             drive, root_id: root_id.into(), nodes: BTreeMap::new(), parallel: 1,
             rescan_after: RESCAN, position: None, read_at: 0, file: None, restored: false,
-            gone: HashMap::new(), longest_feed: LONGEST_FEED, ahead: Vec::new(), background: false, reading: None, touched: HashSet::new(), fresh: HashSet::new(), names: HashMap::new(),
+            gone: HashMap::new(), longest_feed: None, listing: Duration::ZERO, ahead: Vec::new(), background: false, reading: None, touched: HashSet::new(), fresh: HashSet::new(), names: HashMap::new(),
         }
     }
 
@@ -391,6 +403,8 @@ impl Remote {
         if let Some(saved) = listing::load(&path, &self.root_id) {
             (self.nodes, self.read_at, self.restored) = (saved.nodes, saved.read_at, true);
             self.position = Some((saved.cursor, Instant::now()));
+            let folders = self.nodes.values().filter(|meta| meta.is_folder()).count();
+            self.listing = Duration::from_secs(1) + LIST * folders as u32;
         }
         self.file = save.then_some(path);
     }
@@ -408,6 +422,13 @@ impl Remote {
         (self.position, self.reading) = (None, None);
         self.ahead.clear();
         self.touched.clear();
+    }
+
+    /// How many pages of the change feed to read before listing the folder instead. Drive
+    /// reports every item of a trashed folder, for minutes, so that costs up to half
+    /// as much time as the list itself.
+    fn longest(&self) -> usize {
+        self.longest_feed.unwrap_or_else(|| ((self.listing / 2).as_millis() / PAGE.as_millis()).clamp(3, 30) as usize)
     }
 
     /// Everything below a folder.
@@ -448,7 +469,7 @@ impl Remote {
             None => (String::new(), true),
         };
         let mut read = Reading { pages: ahead, cursor, waited: 0, all, listed: None };
-        let (drive, id, parallel, most) = (self.drive.clone(), self.root_id.clone(), self.parallel, self.longest_feed);
+        let (drive, id, parallel, most) = (self.drive.clone(), self.root_id.clone(), self.parallel, self.longest());
         if !background || self.position.is_none() {
             read.go_on(&*drive, &id, parallel, most, false)?;
             return self.adopt(read);
@@ -474,6 +495,7 @@ impl Remote {
         let before = read.listed.map(|listed| {
             // A large tree takes long to read, so do that less often.
             self.rescan_after = RESCAN.max(listed.took * 20);
+            self.listing = listed.took;
             (scanned, self.read_at) = (Instant::now(), listed.read_at);
             self.gone.clear();
             std::mem::replace(&mut self.nodes, listed.nodes)

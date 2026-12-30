@@ -1,7 +1,7 @@
 //! The local side: scanning, and careful changes to files.
 
 use crate::error::{check_stop, Error, Result};
-use crate::paths::{hex, ignored, join, key_of, name_of, parent_of, random_hex, Entries, Entry, Kind};
+use crate::paths::{hex, ignored, join, key_of, name_of, parent_of, random_hex, temp_name, Entries, Entry, Kind};
 use std::cell::RefCell;
 use chrono::{Local as Clock, NaiveDateTime};
 use md5::{Digest, Md5};
@@ -68,6 +68,8 @@ pub struct Local {
     pub root: PathBuf,
     recovery: PathBuf,
     pub settle: Duration,
+    /// Remove unfinished downloads of a program that was killed.
+    pub tidy: bool,
     identity: (u64, u64),
     hashes: HashMap<Stamp, String>,
     /// Spelling of items that cannot be synced, for messages.
@@ -78,7 +80,7 @@ impl Local {
     pub fn new(root: &Path, recovery: &Path, settle: Duration) -> Result<Self> {
         let m = fs::metadata(root)?;
         Ok(Local {
-            root: root.into(), recovery: recovery.into(), settle, identity: (m.dev(), m.ino()),
+            root: root.into(), recovery: recovery.into(), settle, tidy: false, identity: (m.dev(), m.ino()),
             hashes: HashMap::new(), names: HashMap::new(),
         })
     }
@@ -221,6 +223,12 @@ impl Local {
                 scan.held.insert(key_of(&rel), "the filename is not valid text".into());
                 continue;
             };
+            if let Some(left) = temp_name(name) {
+                if left && self.tidy {
+                    let _ = fs::remove_file(folder.join(name));
+                }
+                continue;
+            }
             let key = join(key_prefix, &key_of(name));
             if ignored(&key, patterns) {
                 scan.skipped.insert(join(prefix, name));

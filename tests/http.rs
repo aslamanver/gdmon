@@ -1,9 +1,9 @@
 //! The real HTTP code against a small scripted server on this computer.
 
-use gdrive_sync::auth::Auth;
-use gdrive_sync::drive::{Drive, HttpDrive, Update};
-use gdrive_sync::error::Error;
-use gdrive_sync::progress::{carry, Progress};
+use gdmon::auth::Auth;
+use gdmon::drive::{Drive, HttpDrive, Update};
+use gdmon::error::Error;
+use gdmon::progress::{carry, Progress};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread::JoinHandle;

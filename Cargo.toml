@@ -1,8 +1,8 @@
 [package]
-name = "gdrive-sync"
+name = "gdmon"
 version = "0.1.0"
 edition = "2021"
-description = "Two-way sync between a local folder and a Google Drive folder"
+description = "GDMon (Google Drive Monitor): two-way sync between a local folder and a Google Drive folder"
 publish = false
 
 [dependencies]

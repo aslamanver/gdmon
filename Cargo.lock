@@ -374,7 +374,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gdrive-sync"
+name = "gdmon"
 version = "0.1.0"
 dependencies = [
  "base64",

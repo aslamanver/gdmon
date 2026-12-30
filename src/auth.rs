@@ -232,7 +232,7 @@ fn browser_login(agent: &ureq::Agent, client: &Value) -> Result<Value> {
         ("code_verifier", &verifier),
     ])?;
     if !text(&reply, "scope").split(' ').any(|s| s == SCOPE) {
-        return Err(Error::fatal("Google Drive access was not allowed. Tick the Drive box when you sign in"));
+        return Err(Error::fatal("Google Drive access was not allowed.\nRun gdmon --setup to try again, and tick the Drive box when you sign in."));
     }
     Ok(json!({
         "token": reply["access_token"], "refresh_token": reply["refresh_token"],
@@ -271,7 +271,7 @@ fn parse_callback(request: &str, state: &str) -> Option<Result<String>> {
         return None;
     }
     if let Some(error) = get("error") {
-        return Some(Err(Error::fatal(format!("Google sign-in was not completed: {error}"))));
+        return Some(Err(Error::fatal(format!("Google sign-in was not completed: {error}.\nRun gdmon --setup to try again."))));
     }
     get("code").map(Ok)
 }

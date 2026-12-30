@@ -1,4 +1,4 @@
-//! What both sides last agreed on. Shares its format with gdrive_sync.py.
+//! What both sides last agreed on. Shares its format with the earlier Python version.
 
 use crate::config::Direction;
 use crate::error::Result;
@@ -160,7 +160,7 @@ fn remove(conn: &Connection, keys: &[String]) -> rusqlite::Result<()> {
 
 /// Name of the state folder for one local folder, Drive folder and account.
 ///
-/// This equals what gdrive_sync.py computes, so that both programs share the
+/// This equals what the earlier Python version computes, so that both programs share the
 /// saved state and the lock when given the same --state-dir.
 pub fn identity(root: &str, folder_id: &str, user_id: &str) -> String {
     let json = format!("[{}, {}, {}]", python_json(root), python_json(folder_id), python_json(user_id));

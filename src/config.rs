@@ -2,7 +2,7 @@
 //! not be typed.
 
 use crate::error::{Error, Result};
-use crate::paths::{IGNORE_FILE, TEMP_PREFIX};
+use crate::paths::{temp_file, IGNORE_FILE};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -69,7 +69,7 @@ impl Config {
     /// Read the settings again. The error is only what is wrong, for a short message.
     pub fn read(root: &Path) -> std::result::Result<Config, String> {
         let text = fs::read_to_string(root.join(FILE)).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => "the file is missing".to_string(),
+            ErrorKind::NotFound => "the file is missing. Run gdmon --setup to set it up again".to_string(),
             _ => format!("cannot read it: {e}"),
         })?;
         parse(&text)
@@ -79,7 +79,7 @@ impl Config {
     pub fn load(root: &Path) -> Result<Config> {
         let path = root.join(FILE);
         let text = fs::read_to_string(&path).map_err(|e| match e.kind() {
-            ErrorKind::NotFound => Error::fatal("Not set up yet. Run gdrive-sync --setup"),
+            ErrorKind::NotFound => Error::fatal("This folder is not set up yet.\nRun gdmon --setup to set it up."),
             _ => Error::fatal(format!("cannot read {}: {e}", path.display())),
         })?;
         parse(&text).map_err(|e| Error::fatal(format!("{}: {e}", path.display())))
@@ -106,7 +106,7 @@ folder_id =
 # recovery_days = 3
 
 # More files and folders to skip, like "name" or "*.log"; "!name" syncs it anyway (default: only --ignore and .driveignore)
-# ignore = ["node_modules", "*.log"]
+# ignore = [".env", ".env.*", "credentials.json", ".git", "node_modules", ".venv", ".next", ".turbo", ".DS_Store", "._*"]
 "##;
 
 fn read_or_new(root: &Path) -> Result<String> {
@@ -216,7 +216,7 @@ pub fn create_rules(root: &Path) -> Result<bool> {
 /// Write a file in one step: it is never half written. False if it exists and must not be replaced.
 fn write_whole(path: &Path, text: &str, replace: bool) -> Result<bool> {
     let failed = |e: std::io::Error| Error::fatal(format!("cannot save {}: {e}", path.display()));
-    let mut file = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(path.parent().unwrap_or(path)).map_err(failed)?;
+    let mut file = temp_file(path.parent().unwrap_or(path)).map_err(failed)?;
     file.write_all(text.as_bytes()).map_err(failed)?;
     let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode());
     file.as_file().set_permissions(fs::Permissions::from_mode(mode)).map_err(failed)?;
@@ -243,7 +243,7 @@ pub fn short(path: &Path) -> String {
 
 /// Where the login files and the sync state are kept, inside the user's home
 /// folder. To move them, change only this.
-const HOME: &str = ".gdrive-sync";
+const HOME: &str = ".gdmon";
 
 /// The home folder (~) is looked up when the app runs, so that no user name is
 /// built into it.
@@ -303,6 +303,11 @@ fn list<'a>(first: &'a str, start: usize, lines: &mut impl Iterator<Item = (usiz
     }
 }
 
+/// Could this be a Drive folder ID?
+pub fn is_id(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
 /// One "name = value" per line; lines starting with # are comments.
 fn parse(text: &str) -> std::result::Result<Config, String> {
     let (mut config, mut seen) = (Config::default(), Vec::new());
@@ -321,8 +326,8 @@ fn parse(text: &str) -> std::result::Result<Config, String> {
         seen.push(name);
         match name {
             "folder_id" => {
-                if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
-                    return Err(at("folder_id must be a Drive folder ID, not a URL"));
+                if !is_id(value) {
+                    return Err(at("folder_id must be a Drive folder ID, not a URL. Run gdmon --setup to choose the folder"));
                 }
                 config.folder_id = value.into();
             }
@@ -354,7 +359,7 @@ fn parse(text: &str) -> std::result::Result<Config, String> {
         }
     }
     if config.folder_id.is_empty() {
-        return Err("folder_id is missing. Run gdrive-sync --setup".into());
+        return Err("folder_id is missing. Run gdmon --setup to choose the folder".into());
     }
     Ok(config)
 }
@@ -366,7 +371,7 @@ mod tests {
     #[test]
     fn reads_settings() {
         let home = tempfile::tempdir().unwrap();
-        assert!(Config::load(home.path()).unwrap_err().to_string().contains("Run gdrive-sync --setup"));
+        assert!(Config::load(home.path()).unwrap_err().to_string().contains("Run gdmon --setup"));
         fs::write(home.path().join(FILE), "# note\r\nfolder_id = a-B_1\r\n\nparallel=16\n").unwrap();
         let config = Config::load(home.path()).unwrap();
         assert_eq!(config, Config { folder_id: "a-B_1".into(), parallel: Some(16), ..Config::default() });
@@ -377,6 +382,12 @@ mod tests {
         for direction in Direction::ALL {
             assert_eq!(parse(&format!("folder_id = a\ndirection = {}", direction.name())).unwrap().direction, Some(direction));
         }
+        for wrong in ["folder_id =", "folder_id = https://drive.google.com/drive/folders/a", "parallel = 2"] {
+            assert!(parse(wrong).unwrap_err().ends_with("Run gdmon --setup to choose the folder"), "{wrong}");
+            fs::write(home.path().join(FILE), wrong).unwrap();
+            assert!(saved(home.path()).is_ok(), "setup can open it: {wrong}");
+        }
+        assert!(!parse("folder_id = a\nparallel = x").unwrap_err().contains("--setup"), "setup cannot open this one");
         assert!(parse("folder_id = a\ndirection = up").unwrap_err().contains("line 2: direction must be both, upload or download"));
         assert!(parse("folder_id = a\ndelete = true").unwrap_err().contains("deletions = always"));
     }
@@ -467,6 +478,8 @@ mod tests {
         let path = home.path().join(IGNORE_FILE);
         assert!(!has_rules(home.path()) && create_rules(home.path()).unwrap() && has_rules(home.path()));
         let rules: Vec<&str> = crate::paths::rules_in(RULES).collect();
+        let example = TEMPLATE.lines().find_map(|line| line.strip_prefix("# ignore")).unwrap();
+        assert_eq!(parse(&format!("folder_id = a\nignore{example}")).unwrap().ignore, rules, "the example in .drive has them all");
         assert!(rules.contains(&".env") && rules.contains(&"node_modules") && rules.contains(&"._*"), "{rules:?}");
         fs::write(&path, "mine").unwrap();
         assert!(!create_rules(home.path()).unwrap());

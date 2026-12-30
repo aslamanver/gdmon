@@ -1,5 +1,5 @@
 //! Builds the Google client from credentials.json in this folder into the app, as the default
-//! for when ~/.gdrive-sync/credentials.json is absent. Only a scrambled copy is written, to the build
+//! for when ~/.gdmon/credentials.json is absent. Only a scrambled copy is written, to the build
 //! folder. This hides it from plain view; it cannot stop a determined person.
 
 use serde_json::{json, Value};

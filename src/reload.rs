@@ -69,7 +69,7 @@ impl Settings {
             };
             let Some(folder) = folder else {
                 self.seen = version;
-                return warning("the new Drive folder is not valid");
+                return warning("the new Drive folder is not valid. Run gdmon --setup to choose another one");
             };
             text = format!("Drive folder changed to {}, reloading…", clean(&path_of(drive, &folder)));
         }

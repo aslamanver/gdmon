@@ -187,7 +187,7 @@ impl HttpDrive {
             .timeout_write(Duration::from_secs(60))
             .max_idle_connections(MAX_PARALLEL.into())
             .max_idle_connections_per_host(MAX_PARALLEL.into())
-            .user_agent("gdrive-sync (gzip)") // Google compresses replies only if this says so
+            .user_agent("gdmon (gzip)") // Google compresses replies only if this says so
             .redirects(0) // 308 means "continue" during an upload, not "redirect"
             .build()
     }
@@ -341,7 +341,7 @@ impl HttpDrive {
         if total > SIMPLE_LIMIT {
             return self.send_large(method, &url, metadata, &mut stream, total, &mime);
         }
-        let boundary = format!("gdrive-sync-{}", random_hex(16)?);
+        let boundary = format!("gdmon-{}", random_hex(16)?);
         let head = format!(
             "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n\
              --{boundary}\r\nContent-Type: {mime}\r\n\r\n");

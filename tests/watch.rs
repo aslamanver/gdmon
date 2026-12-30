@@ -1,6 +1,6 @@
 //! Real file changes, reported by the operating system.
 
-use gdrive_sync::watch::{LocalChanges, Watcher};
+use gdmon::watch::{LocalChanges, Watcher};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ fn start() -> (tempfile::TempDir, PathBuf, Watcher) {
 }
 
 fn noticed(watcher: &mut Watcher, seconds: u64) -> bool {
-    let patterns = ["node_modules".to_string(), ".gdrive-sync-*".to_string(), ".driveignore".to_string()];
+    let patterns = ["node_modules".to_string(), ".gdmon-*".to_string(), ".driveignore".to_string()];
     watcher.wait(Instant::now() + Duration::from_secs(seconds), &patterns).unwrap()
 }
 
@@ -48,7 +48,7 @@ fn every_kind_of_change_is_noticed() {
 fn ignored_files_and_reading_are_not_changes() {
     let (_tmp, root, mut watcher) = start();
     fs::write(root.join("node_modules/x"), "1").unwrap();
-    fs::write(root.join(".gdrive-sync-abc"), "1").unwrap();
+    fs::write(root.join(".gdmon-abc"), "1").unwrap();
     fs::write(root.join("sub/.driveignore"), "1").unwrap();
     fs::read(root.join("old")).unwrap();
     assert!(!noticed(&mut watcher, 2));

@@ -303,8 +303,8 @@ fn dates([created, modified]: &[String; 2]) -> String {
 }
 
 fn old_folder(drive: &dyn Drive, id: &str) -> Result<Option<Old>> {
-    if id.is_empty() {
-        return Ok(None);
+    if !config::is_id(id) {
+        return Ok(None); // nothing yet, or something else such as a web address
     }
     Ok(drive.get_dated(id)?.filter(|(f, _)| f.is_folder() && !f.trashed).map(|(folder, times)| {
         Old { path: clean(&path_of(drive, &folder)), folder, dates: dates(&times) }

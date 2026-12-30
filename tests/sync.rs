@@ -1,14 +1,14 @@
 //! Sync behaviour against an in-memory Drive. No network, no login.
 
-use gdrive_sync::drive::{path_of, Changes, Drive, Meta, Update, FOLDER};
-use gdrive_sync::config::Direction;
-use gdrive_sync::error::{Error, Result};
-use gdrive_sync::local::Local;
-use gdrive_sync::progress::Progress;
-use gdrive_sync::remote::Remote;
-use gdrive_sync::state::State;
-use gdrive_sync::sync::{deletion_limit, run_once, watch, Choice, Options, Sync};
-use gdrive_sync::watch::LocalChanges;
+use gdmon::drive::{path_of, Changes, Drive, Meta, Update, FOLDER};
+use gdmon::config::Direction;
+use gdmon::error::{Error, Result};
+use gdmon::local::Local;
+use gdmon::progress::Progress;
+use gdmon::remote::Remote;
+use gdmon::state::State;
+use gdmon::sync::{deletion_limit, run_once, watch, Choice, Options, Sync};
+use gdmon::watch::LocalChanges;
 use md5::{Digest, Md5};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +43,8 @@ struct Fake {
     list_delay: AtomicU64,
     most_looking: AtomicUsize,
     refuse: RefCell<Option<String>>,
+    /// This is reported again and again, more often than anyone can read it.
+    flood: RefCell<Option<String>>,
     /// The nth creation arrives late: its reply is lost, and the item is there only
     /// when the app creates something again.
     late_in: Cell<i32>,
@@ -252,6 +254,9 @@ impl Drive for Shared {
     fn changes(&self, cursor: &str) -> Result<Changes> {
         let fake = self.fake();
         fake.calls.borrow_mut().push("changes");
+        if let Some(id) = &*fake.flood.borrow() {
+            (0..4).for_each(|_| fake.log.borrow_mut().push(id.clone()));
+        }
         // Two changes per page, to exercise paging.
         let log = fake.log.borrow().clone();
         let Some(from) = cursor.parse::<usize>().ok().filter(|at| *at <= log.len()) else {
@@ -1350,7 +1355,7 @@ fn outage_during_parallel_transfers_records_what_finished() {
         .filter(|e| !e.md5.is_empty() && e.rel != ".driveignore").count();
     assert_eq!(reported, recorded);
     assert!((1..24).contains(&recorded), "{recorded}");
-    let leftovers = t.names().into_iter().filter(|n| n.contains(".gdrive-sync-")).count();
+    let leftovers = t.names().into_iter().filter(|n| n.contains(".gdmon-")).count();
     assert_eq!(leftovers, 0, "temporary files left behind");
 
     t.drive.offline.set(false);
@@ -1652,7 +1657,7 @@ fn a_new_look_does_not_wait_for_a_slow_upload() {
 #[test]
 fn new_folders_need_no_checks() {
     let mut t = nested(4);
-    t.sync.remote.longest_feed = usize::MAX; // a full listing would add to the counts
+    t.sync.remote.longest_feed = Some(usize::MAX); // a full listing would add to the counts
     t.sync.check(true).unwrap();
     let count = |t: &Test, name: &str| t.drive.calls.borrow().iter().filter(|c| **c == name).count();
     assert_eq!(count(&t, "create"), 1 + 5 + 5 + 15);
@@ -1736,7 +1741,7 @@ fn a_repeat_that_drive_refuses_was_already_there() {
 #[test]
 fn only_driveignore_decides() {
     let mut t = Test::bare(PLAIN);
-    for rel in [".env", ".git/c", "node_modules/m", "a.log", "out/x", ".gdrive-sync-tmp"] {
+    for rel in [".env", ".git/c", "node_modules/m", "a.log", "out/x", ".gdmon-tmp"] {
         t.write(rel, "x");
     }
     t.write(".driveignore", "*.log\n# note\nout/\n");
@@ -1748,7 +1753,7 @@ fn only_driveignore_decides() {
 #[test]
 fn everything_is_synced_without_driveignore() {
     let mut t = Test::bare(PLAIN);
-    t.write(".env", "e"); t.write("node_modules/m", "m"); t.write(".gdrive-sync-tmp", "ours");
+    t.write(".env", "e"); t.write("node_modules/m", "m"); t.write(".gdmon-tmp", "ours");
     assert!(!t.cycle().contains("driveignore"));
     assert_eq!(t.drive.tree().into_keys().collect::<Vec<_>>(), [".env", "node_modules", "node_modules/m"]);
 }
@@ -2022,7 +2027,7 @@ fn random_seeds(shard: u64) {
                 t.sync.follow = Duration::ZERO; // read the change feed all the time
             }
             // Read Drive while acting, and often all of it.
-            (t.sync.remote.background, t.sync.remote.longest_feed) = (seed % 5 < 2, 1 + seed as usize % 3);
+            (t.sync.remote.background, t.sync.remote.longest_feed) = (seed % 5 < 2, Some(1 + seed as usize % 3));
             t.cycles(5);
             for _ in 0..100 {
                 if !t.sync.more && t.sync.remote.reading().is_none() { break }
@@ -2074,7 +2079,7 @@ fn random_directions(shard: u64) {
             if seed % 3 == 0 {
                 t.sync.slice = Duration::ZERO; // one transfer per pass
             }
-            (t.sync.remote.background, t.sync.remote.longest_feed) = (seed % 5 < 2, 1 + seed as usize % 3);
+            (t.sync.remote.background, t.sync.remote.longest_feed) = (seed % 5 < 2, Some(1 + seed as usize % 3));
             let agreed: BTreeSet<String> = t.sync.state.entries.values().map(|e| e.md5.clone()).collect();
             if std::env::var("ONLY").is_ok() { // look closely at one seed
                 let base = |t: &Test| t.sync.state.entries.iter().map(|(k, e)| format!("{k}[{} {}]", e.id, e.ino % 1000)).collect::<Vec<_>>().join(" ");
@@ -2515,7 +2520,7 @@ fn a_long_change_feed_is_cut_short() {
         (0..200).for_each(|i| t.drive.write(id, &i.to_string())); // 100 pages
         t.drive.calls.borrow_mut().clear();
         assert_eq!(t.sync.remote.refresh().unwrap(), news);
-        assert_eq!((count(&t, "changes"), count(&t, "start")), (10, 1));
+        assert_eq!((count(&t, "changes"), count(&t, "start")), (3, 1), "a small folder is quicker to list");
         t.cycles(2);
         t.assert_synced();
     }
@@ -2555,6 +2560,60 @@ fn drive_is_read_in_the_background() {
     assert!(!t.path("gone").exists());
 }
 
+/// Drive reports each item of a large deletion, faster than the reports can be read.
+#[test]
+fn an_endless_change_feed_holds_up_nothing() {
+    for background in [true, false] {
+        let mut t = Test::new(DELETE_ANY);
+        t.write("a", "1");
+        *t.drive.flood.borrow_mut() = Some(t.drive.put("elsewhere", Some("0"), "ELSEWHERE"));
+        t.sync.remote.background = background;
+        for i in 0..5 {
+            t.drive.file(&format!("theirs {i}"), "1");
+            t.write(&format!("ours {i}"), "1");
+            t.drive.calls.borrow_mut().clear();
+            for _ in 0..3 {
+                t.sync.check(true).unwrap();
+                let begun = Instant::now();
+                while t.sync.remote.reading().is_some() && !t.sync.remote.has_read() {
+                    assert!(begun.elapsed() < Duration::from_secs(5), "never ends");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            t.sync.check(true).unwrap();
+            t.read_on();
+            assert!(t.path(&format!("theirs {i}")).exists() && t.drive.tree().contains_key(&format!("ours {i}")));
+            let pages = t.drive.calls.borrow().iter().filter(|c| **c == "changes").count();
+            assert!(pages <= 4 * 7, "{pages} pages for four looks");
+        }
+        *t.drive.flood.borrow_mut() = None;
+        for _ in 0..200 { t.cycle(); }
+        t.assert_synced();
+    }
+}
+
+#[test]
+fn unfinished_downloads_of_a_killed_program_are_removed() {
+    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    let old = ended.id();
+    ended.wait().unwrap();
+    let left = [format!(".gdmon-{old}-aB3xYz"), format!("dir/.gdmon-{old}-000000")];
+    let keep = [format!(".gdmon-{}-aB3xYz", std::process::id()), ".gdmon-1-aB3xYz".into(), // both are running
+                ".gdmon-notes".into(), format!(".gdmon-{old}-my notes"), format!(".gdmon-{old}-aB3xYz.txt"), format!("gdmon-{old}-aB3xYz")];
+    let folder = format!("dir/.gdmon-{old}-folder");
+    for apply in [false, true] {
+        let mut t = Test::new(Setup { apply, ..PLAIN });
+        for name in left.iter().chain(&keep) { t.write(name, "part"); }
+        t.write(&format!("{folder}/mine"), "not a file of ours");
+        let shown = t.cycle();
+        for name in &left { assert_eq!(t.path(name).exists(), !apply, "{name}, apply: {apply}"); }
+        for name in &keep { assert!(t.path(name).exists(), "{name}"); }
+        assert!(t.path(&format!("{folder}/mine")).exists());
+        assert!(left.iter().all(|name| !shown.split([',', ' ', '\n']).any(|word| word == name)), "nobody has to know: {shown}");
+        assert!(!t.drive.tree().keys().any(|k| k.contains(".gdmon-")));
+    }
+}
+
 #[test]
 fn what_was_read_before_our_own_changes_does_not_undo_them() {
     for feed in [1, usize::MAX] { // all of Drive, or only the changes
@@ -2566,7 +2625,7 @@ fn what_was_read_before_our_own_changes_does_not_undo_them() {
             let id = t.drive.find(name);
             t.drive.log.borrow_mut().push(id);
         }
-        t.sync.remote.longest_feed = feed;
+        t.sync.remote.longest_feed = Some(feed);
         t.drive.delay.store(300, SeqCst); // Drive is read long before these arrive there
         t.remove("gone"); t.write("edited", "2"); t.write("sub/new", "n");
         fs::rename(t.path("old"), t.path("renamed")).unwrap();
@@ -2750,6 +2809,7 @@ fn saved(setup: Setup) -> Test {
 }
 
 fn check(t: &mut Test, reads_everything: bool) {
+    t.sync.remote.longest_feed = Some(10); // the fake has only two changes on a page
     t.cycle();
     assert_eq!(t.drive.calls.borrow().contains(&"start"), reads_everything);
     t.cycle();
@@ -2779,7 +2839,7 @@ fn after_a_crash_the_older_list_is_brought_up_to_date() {
 
 #[test]
 fn a_doubtful_list_is_not_used() {
-    use gdrive_sync::listing;
+    use gdmon::listing;
     let day = listing::LONGEST;
     let resave = |path: &Path, root: &str, cursor: Option<&str>, age: i64| {
         let l = listing::load(path, "ROOT").unwrap();
@@ -3330,11 +3390,11 @@ type Answer = Box<dyn Fn(&str) -> Option<usize>>;
 /// Run setup with these answers, one for each question. Returns the outcome and
 /// everything that was shown.
 fn set_up(t: &Test, choices: Vec<Answer>) -> (Result<bool>, String) {
-    use gdrive_sync::setup::{run, Console, Early};
+    use gdmon::setup::{run, Console, Early};
     let (said, choices) = (RefCell::new(String::new()), RefCell::new(choices.into_iter()));
     let say = |text: &str| *said.borrow_mut() += &format!("{text}\n");
     let drive = Shared { fake: t.drive.clone(), turn: Mutex::new(()) };
-    let old = gdrive_sync::config::saved(&t.root).unwrap().folder_id;
+    let old = gdmon::config::saved(&t.root).unwrap().folder_id;
     let outcome = run(&t.root, &drive, &Early::now(&drive, &old), &Console {
         say: &say,
         clear: &|| say("(clear)"),
@@ -3412,8 +3472,8 @@ fn setup_with_enter_only_takes_the_defaults() {
               "Sync deletions too?  (3 of 5)\n\n  ❯ Never    ", "Skip common files?  (4 of 5)\n\n  ❯ Yes   ", "Change advanced settings?  (5 of 5)\n\n  ❯ No              keep them", "✓ Advanced        Auto files at once · check every 5 s · keep deleted files 3 days\n",
               "Save these settings?\n\n  ❯ Yes");
     contains!(shown_settings(&t), "  Current settings  ", "Top/photos ", "    Skip files      10 rules  ");
-    let config = gdrive_sync::config::Config::load(&t.root).unwrap();
-    assert_eq!(config, gdrive_sync::config::Config { folder_id: photos.clone(), ..Default::default() }, "defaults are not written");
+    let config = gdmon::config::Config::load(&t.root).unwrap();
+    assert_eq!(config, gdmon::config::Config { folder_id: photos.clone(), ..Default::default() }, "defaults are not written");
     contains!(setup_file(&t), &format!("\nfolder_id = {photos}\n"), "# direction = upload", "# deletions = always");
     contains!(fs::read_to_string(t.path(".driveignore")).unwrap(), "\n.env\n", "\nnode_modules\n");
     assert!(!t.drive.calls.borrow().iter().any(|c| ["create", "update"].contains(c)), "Drive is only read");
@@ -3545,7 +3605,7 @@ fn setup_resets_to_the_defaults() {
     contains!(said.rsplit_once("Current settings").unwrap().1, "Files at once   Auto  ", "nothing changed");
     contains!(shown_settings(&t), "Top/a ", "Direction       Both  ", "Deletions       Never  ", "Skip files      1 rule ", 
               "Files at once   Auto ", "Check every     5 seconds ", "Keep deleted    3 days ");
-    assert_eq!(gdrive_sync::config::Config::load(&t.root).unwrap(), gdrive_sync::config::Config { folder_id: a, ..Default::default() });
+    assert_eq!(gdmon::config::Config::load(&t.root).unwrap(), gdmon::config::Config { folder_id: a, ..Default::default() });
     contains!(setup_file(&t), "# direction = upload", "# ignore = ");
     assert_eq!(fs::read_to_string(t.path(".driveignore")).unwrap(), "secret");
     // Nothing to warn about any more.
@@ -3610,7 +3670,7 @@ fn save_settings(t: &Test, text: &str, age_in_seconds: u64) {
 
 #[test]
 fn new_settings_are_noticed() {
-    use gdrive_sync::reload::{Reload, Settings};
+    use gdmon::reload::{Reload, Settings};
     let t = Test::new(PLAIN);
     let (a, b, old) = (t.drive.folder("a"), t.drive.folder("b"), t.drive.folder("old"));
     let file = t.drive.file("file", "x");
@@ -3672,7 +3732,7 @@ fn new_settings_are_noticed() {
 /// Watch until the settings change; each step says whether something changed locally.
 #[test]
 fn new_settings_end_the_watching() {
-    use gdrive_sync::reload::Settings;
+    use gdmon::reload::Settings;
     struct Steps { left: Vec<Box<dyn FnMut() -> bool>>, waited: Rc<RefCell<Vec<f32>>>, knows: bool }
     impl LocalChanges for Steps {
         fn wait(&mut self, until: Instant, _: &[String]) -> Result<bool> {
@@ -3712,7 +3772,7 @@ fn new_settings_end_the_watching() {
 
 #[test]
 fn new_settings_are_noticed_during_a_long_upload() {
-    use gdrive_sync::reload::Settings;
+    use gdmon::reload::Settings;
     let mut t = Test::new(Setup { parallel: 2, ..PLAIN });
     let folder = t.drive.folder("x");
     save_settings(&t, &format!("folder_id = {folder}\n"), 100);

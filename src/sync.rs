@@ -596,7 +596,8 @@ pub struct Sync {
 
 // Each step runs for real with --apply; a preview only updates the models.
 impl Sync {
-    pub fn new(local: Local, mut remote: Remote, state: State, mut options: Options) -> Self {
+    pub fn new(mut local: Local, mut remote: Remote, state: State, mut options: Options) -> Self {
+        local.tidy = options.apply;
         remote.parallel = options.parallel;
         let resolve = options.resolve.drain(..).map(|(p, c)| (key_of(p.trim_matches('/')), c)).collect();
         Sync {
@@ -894,7 +895,7 @@ impl Sync {
             (Download, l, Some(entry)) => {
                 let rel = l.map_or_else(|| self.local_rel(key, name_of(&entry.rel)), |l| Ok(l.rel))?;
                 let path = self.local.path(&rel)?;
-                let file = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(path.parent().unwrap())?;
+                let file = temp_file(path.parent().unwrap())?;
                 Ok(Job::Download { entry, rel, file })
             }
             _ => Err(Error::changed("nothing left to transfer")),

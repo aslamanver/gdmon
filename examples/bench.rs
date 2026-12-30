@@ -2,15 +2,15 @@
 //!
 //! Run: cargo run --release --example bench
 
-use gdrive_sync::config::Direction;
-use gdrive_sync::drive::{Changes, Drive, Meta, Update, FOLDER};
-use gdrive_sync::error::Result;
-use gdrive_sync::local::{md5_of, Local};
-use gdrive_sync::progress::Progress;
-use gdrive_sync::remote::Remote;
-use gdrive_sync::state::State;
-use gdrive_sync::sync::{Options, Sync};
-use gdrive_sync::watch::{LocalChanges, Watcher};
+use gdmon::config::Direction;
+use gdmon::drive::{Changes, Drive, Meta, Update, FOLDER};
+use gdmon::error::Result;
+use gdmon::local::{md5_of, Local};
+use gdmon::progress::Progress;
+use gdmon::remote::Remote;
+use gdmon::state::State;
+use gdmon::sync::{Options, Sync};
+use gdmon::watch::{LocalChanges, Watcher};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;

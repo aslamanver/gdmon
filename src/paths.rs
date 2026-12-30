@@ -3,9 +3,27 @@
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
 use std::path::Path;
+use tempfile::NamedTempFile;
 use unicode_normalization::UnicodeNormalization;
 
-pub const TEMP_PREFIX: &str = ".gdrive-sync-";
+pub const TEMP_PREFIX: &str = ".gdmon-";
+
+/// A file that is put in its place once it is complete. Its name tells which program
+/// is writing it: ".gdmon-1234-aB3xYz".
+pub fn temp_file(folder: &Path) -> std::io::Result<NamedTempFile> {
+    tempfile::Builder::new().prefix(&format!("{TEMP_PREFIX}{}-", std::process::id())).tempfile_in(folder)
+}
+
+/// Whether this is the name of such a file, and whether its program has ended without
+/// removing it, because it was killed or the computer was switched off.
+pub fn temp_name(name: &str) -> Option<bool> {
+    let (id, random) = name.strip_prefix(TEMP_PREFIX)?.split_once('-')?;
+    let ours = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        && random.len() == 6 && random.bytes().all(|b| b.is_ascii_alphanumeric());
+    let id = id.parse::<libc::pid_t>().ok().filter(|id| ours && *id > 0)?;
+    // Signal 0 only asks whether there is such a program.
+    Some(unsafe { libc::kill(id, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+}
 pub const IGNORE_FILE: &str = ".driveignore";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -258,8 +276,8 @@ mod tests {
             ("node_modules", vec!["!Node_Modules/", "node_modules"], "node_modules", true),
             ("!a.log\n*.log", vec![], "a.log", true), ("*.log\n!a.log", vec![], "a.log", false), ("*.log\n!a.log", vec![], "b.log", true),
             ("# x\n!\n/", vec!["", "! "], "x", false), ("*\n!docs/a", vec![], "docs/a", false),
-            ("!.drive\n!.driveignore", vec!["!.drive*", "!.gdrive-sync-1"], ".drive", true),
-            ("", vec!["!.drive*"], ".driveignore", true), ("", vec!["!.gdrive*"], "a/.gdrive-sync-1", true),
+            ("!.drive\n!.driveignore", vec!["!.drive*", "!.gdmon-1"], ".drive", true),
+            ("", vec!["!.drive*"], ".driveignore", true), ("", vec!["!.gdmon*"], "a/.gdmon-1", true),
         ] {
             assert_eq!(ignored(key, &all(rules, &extra)), expected, "{rules:?} {extra:?} {key}");
         }

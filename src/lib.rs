@@ -1,4 +1,4 @@
-//! Two-way sync between a local folder and a Google Drive folder.
+//! GDMon (Google Drive Monitor): two-way sync between a local folder and a Google Drive folder.
 
 pub mod auth;
 pub mod config;

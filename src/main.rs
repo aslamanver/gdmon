@@ -1,17 +1,17 @@
 use clap::Parser;
-use gdrive_sync::auth::{Auth, Client};
-use gdrive_sync::config::{self, Config, Deletions, Direction};
-use gdrive_sync::drive::{path_of, Drive, HttpDrive};
-use gdrive_sync::error::{check_stop, request_stop, Error, Result};
-use gdrive_sync::local::Local;
-use gdrive_sync::progress::{About, Progress, LABEL};
-use gdrive_sync::reload::Settings;
-use gdrive_sync::remote::Remote;
-use gdrive_sync::setup;
-use gdrive_sync::state::{identity, State};
-use gdrive_sync::sync::{persist, run_once, watch, Choice, Options, Sync};
-use gdrive_sync::terminal;
-use gdrive_sync::watch::{LocalChanges, Poll, Watcher};
+use gdmon::auth::{Auth, Client};
+use gdmon::config::{self, Config, Deletions, Direction};
+use gdmon::drive::{path_of, Drive, HttpDrive};
+use gdmon::error::{check_stop, request_stop, Error, Result};
+use gdmon::local::Local;
+use gdmon::progress::{About, Progress, LABEL};
+use gdmon::reload::Settings;
+use gdmon::remote::Remote;
+use gdmon::setup;
+use gdmon::state::{identity, State};
+use gdmon::sync::{persist, run_once, watch, Choice, Options, Sync};
+use gdmon::terminal;
+use gdmon::watch::{LocalChanges, Poll, Watcher};
 use std::cell::Cell;
 use std::fs::{DirBuilder, File};
 use std::io::{IsTerminal, Write};
@@ -42,7 +42,7 @@ Which way to sync (--direction, or direction in .drive):
   - If both sides changed a file, you choose with --resolve. That may change either side.
   - Back to both: you choose with --resolve what to do about earlier changes.
   Example, a backup that never changes the files here:
-    gdrive-sync --apply --direction upload --deletions always
+    gdmon --apply --direction upload --deletions always
 
 What is not synced:
   All three lists count: --ignore, ignore in .drive, and .driveignore.
@@ -51,7 +51,7 @@ What is not synced:
     *.log          everything that ends with .log
     !keep.log      sync it, although another line says to skip it";
 
-/// Sync a local folder with Google Drive: both ways, upload only or download only. Shows a preview unless you add --apply.
+/// GDMon (Google Drive Monitor) syncs a local folder with Google Drive: both ways, upload only or download only. Shows a preview unless you add --apply.
 #[derive(Parser)]
 #[command(version, after_help = FILES)]
 struct Args {
@@ -170,6 +170,11 @@ fn allow_open_files(wanted: libc::rlim_t) {
     }
 }
 
+fn no_folder(account: &str) -> String {
+    format!("Drive folder not found, or {account} cannot open it.\n\
+             Run gdmon --setup to choose a folder, or gdmon --setup --reauth to use another Google account.")
+}
+
 /// Ask for the settings, with the arrow keys.
 fn set_up(root: &Path, reauth: bool, color: bool) -> Result<bool> {
     if !terminal::can_draw() || !terminal::is_ours() {
@@ -177,14 +182,18 @@ fn set_up(root: &Path, reauth: bool, color: bool) -> Result<bool> {
     }
     config::saved(root)?; // complain about the file before signing in
     let (client, token) = (Client::load(&config::credentials())?, config::token());
+    let mut renew = reauth;
     // Show the settings at once. Whether the login is still good turns out later.
     if let Some(auth) = if reauth { None } else { Auth::saved(&client, &token)? } {
         match ask_settings(root, auth, color) {
-            Err(Error::Auth(_)) => {}
+            Err(Error::Auth(_)) => {
+                println!("Your Google sign-in has expired. Please sign in again.");
+                renew = true;
+            }
             done => return done,
         }
     }
-    let auth = persist(Some(5), &sleep, || Auth::login(&client, &token, reauth))?;
+    let auth = persist(Some(5), &sleep, || Auth::login(&client, &token, renew))?;
     ask_settings(root, auth, color)
 }
 
@@ -283,7 +292,8 @@ fn start(args: Args) -> Result<End> {
     let (user, email) = persist(attempts, &sleep, || drive.user())?;
     // Look the ID up, because "root" is an alias that never appears as a parent.
     let folder = persist(attempts, &sleep, || drive.get(&settings.folder_id))?
-        .ok_or_else(|| Error::fatal("Drive folder not found, or this account cannot open it"))?;
+        .filter(|f| f.is_folder() && !f.trashed)
+        .ok_or_else(|| Error::fatal(no_folder(&email)))?;
 
     let state_dir = base.join(identity(root_text, &folder.id, &user));
     if state_dir.starts_with(&root) || base.canonicalize().is_ok_and(|b| b.starts_with(&root)) {
@@ -299,7 +309,7 @@ fn start(args: Args) -> Result<End> {
         let file = File::options().append(true).create(true).open(state_dir.join("lock"))?;
         // Only protects against programs using the same state folder.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return usage("This folder is already being synced by another gdrive-sync");
+            return usage("This folder is already being synced by another GDMon");
         }
         _lock = Some(file);
         let log = config::limits_log();
@@ -429,7 +439,7 @@ fn main() -> ExitCode {
             ExitCode::from(130)
         }
         Err(Error::Auth(e)) => {
-            eprintln!("Stopped: {e}. Run again with --reauth.");
+            eprintln!("Stopped: {e}.\nRun gdmon --setup to sign in again.");
             ExitCode::from(2)
         }
         Err(Error::Temporary(e)) => {
@@ -457,13 +467,22 @@ mod tests {
         ] {
             let again = typed(options).again();
             assert_eq!(again, expected.split(' ').collect::<Vec<_>>());
-            let args = Args::try_parse_from(std::iter::once("gdrive-sync".into()).chain(again.clone())).unwrap_or_else(|e| panic!("{e}"));
+            let args = Args::try_parse_from(std::iter::once("gdmon".into()).chain(again.clone())).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(args.again(), again, "and once more");
         }
     }
 
     fn typed(options: &str) -> Args {
-        Args::try_parse_from(std::iter::once("gdrive-sync").chain(options.split_whitespace())).unwrap_or_else(|e| panic!("{e}"))
+        Args::try_parse_from(std::iter::once("gdmon").chain(options.split_whitespace())).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_missing_folder_leads_to_setup() {
+        let text = no_folder("me@x.com");
+        assert!(text.contains("me@x.com cannot open it") && text.contains("Run gdmon --setup to choose"));
+        for command in ["--setup", "--setup --reauth"] {
+            assert!(typed(command).setup, "it can be typed like that");
+        }
     }
 
     #[test]
@@ -478,7 +497,7 @@ mod tests {
             assert_eq!(typed(options).copies_deletions(&file(in_file, None)), expected, "{options} {in_file:?}");
         }
         for wrong in [&["--deletions", "yes"][..], &["--deletions", "ask"], &["--deletions"], &["--delete"], &["--no-delete"], &["--yes"]] {
-            assert!(Args::try_parse_from([&["gdrive-sync"], wrong].concat()).is_err(), "{wrong:?}");
+            assert!(Args::try_parse_from([&["gdmon"], wrong].concat()).is_err(), "{wrong:?}");
         }
         for (options, in_file, expected) in [
             ("", None, Direction::Both), ("", Some(Direction::Upload), Direction::Upload),
@@ -486,7 +505,7 @@ mod tests {
         ] {
             assert_eq!(typed(options).goes(&Config { direction: in_file, ..Config::default() }), expected);
         }
-        assert!(Args::try_parse_from(["gdrive-sync", "--direction", "up"]).is_err());
+        assert!(Args::try_parse_from(["gdmon", "--direction", "up"]).is_err());
         for (options, in_file, expected) in [("", None, 3), ("", Some(0), 0), ("--recovery-days 7", Some(0), 7), ("--recovery-days 0", Some(9), 0)] {
             assert_eq!(typed(options).keeps_days(&file(None, in_file)), expected);
         }

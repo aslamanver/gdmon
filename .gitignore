@@ -2,15 +2,16 @@
 /target/
 
 # Your files, not part of the app
-/sync-test/
-/sync-test-2/
+/GDMon Test 1/
+/GDMon Test 2/
 /archives/
 
-# Shortcut to ~/.gdrive-sync, where the login and sync state are kept
-/gdrive-sync
+# Shortcut to ~/.gdmon, where the login and sync state are kept
+/gdmon
 
 # Default Google client, built into the app
 credentials.json
+credentials-*.json
 
 # Logins, in case a copy ends up here
 token.json
