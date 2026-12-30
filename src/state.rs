@@ -1,9 +1,11 @@
 //! What both sides last agreed on. Shares its format with gdrive_sync.py.
 
+use crate::config::Direction;
 use crate::error::Result;
 use crate::paths::{key_of, keys_under, rekey, Entries, Entry, Kind};
 use rusqlite::{params, Connection, OpenFlags};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -16,6 +18,11 @@ pub struct State {
     /// When the open transaction began.
     begun: Option<Instant>,
     pub entries: Entries,
+    /// Which way the last sync went.
+    pub direction: Direction,
+    /// Drive IDs of what was left alone because of an earlier direction, or because of
+    /// both, and is not changed now without asking.
+    pub asked: HashMap<String, Direction>,
 }
 
 fn insert(conn: &Connection, key: &str, e: &Entry) -> rusqlite::Result<usize> {
@@ -34,6 +41,18 @@ fn load(conn: &Connection) -> rusqlite::Result<Entries> {
     rows.collect()
 }
 
+/// The direction, stored under an empty ID, and what is to be asked about.
+fn load_directions(conn: &Connection) -> rusqlite::Result<(Direction, HashMap<String, Direction>)> {
+    let known = conn.prepare("SELECT 1 FROM sqlite_master WHERE name='directions'")?.exists([])?;
+    if !known {
+        return Ok(Default::default()); // from an earlier version
+    }
+    let mut query = conn.prepare("SELECT id, direction FROM directions")?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, Direction::named(&row.get::<_, String>(1)?).unwrap_or_default())))?;
+    let mut asked: HashMap<String, Direction> = rows.collect::<rusqlite::Result<_>>()?;
+    Ok((asked.remove("").unwrap_or_default(), asked))
+}
+
 impl State {
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         if writable {
@@ -41,15 +60,35 @@ impl State {
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS baseline(\
                  key TEXT PRIMARY KEY, rel TEXT, kind TEXT, md5 TEXT, id TEXT, ino TEXT)", [])?;
-            let entries = load(&conn)?;
-            return Ok(State { conn: Some(conn), begun: None, entries });
+            let (entries, (direction, asked)) = (load(&conn)?, load_directions(&conn)?);
+            return Ok(State { conn: Some(conn), begun: None, entries, direction, asked });
         }
-        let entries = if path.exists() {
-            load(&Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?)?
+        let (entries, (direction, asked)) = if path.exists() {
+            let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            (load(&conn)?, load_directions(&conn)?)
         } else {
-            Entries::new()
+            Default::default()
         };
-        Ok(State { conn: None, begun: None, entries })
+        Ok(State { conn: None, begun: None, entries, direction, asked })
+    }
+
+    /// Record which way we sync now, and what to ask about, at the same time.
+    pub fn set_direction(&mut self, direction: Direction, asked: HashMap<String, Direction>) -> Result<()> {
+        if (direction, &asked) == (self.direction, &self.asked) {
+            return Ok(());
+        }
+        (self.direction, self.asked) = (direction, asked);
+        if let Some(conn) = &self.conn {
+            conn.execute("CREATE TABLE IF NOT EXISTS directions(id TEXT PRIMARY KEY, direction TEXT)", [])?;
+        }
+        let rows: Vec<(String, Direction)> = std::iter::once((String::new(), direction))
+            .chain(self.asked.iter().map(|(id, d)| (id.clone(), *d))).collect();
+        self.write(|conn| {
+            conn.execute("DELETE FROM directions", [])?;
+            let mut query = conn.prepare_cached("INSERT INTO directions VALUES (?,?)")?;
+            rows.iter().try_for_each(|(id, d)| query.execute(params![id, d.name()]).map(|_| ()))
+        })?;
+        self.flush()
     }
 
     /// Changes made in quick succession share a transaction, which is far

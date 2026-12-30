@@ -3,6 +3,7 @@
 use gdrive_sync::auth::Auth;
 use gdrive_sync::drive::{Drive, HttpDrive, Update};
 use gdrive_sync::error::Error;
+use gdrive_sync::progress::{carry, Progress};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread::JoinHandle;
@@ -107,31 +108,127 @@ fn retries_temporary_errors_but_not_refusals() {
 fn creating_is_never_repeated() {
     // A second request would find no server and fail differently.
     let (drive, server) = serve(vec![reply("503 Busy", "", "")]);
-    assert!(matches!(drive.create_folder("d", "p"), Err(Error::Temporary(m)) if m == "HTTP 503"));
+    assert!(matches!(drive.create_folder("n1", "d", "p"), Err(Error::Temporary(m)) if m == "HTTP 503"));
     let seen = server.join().unwrap();
     assert!(seen[0].text().contains(r#""parents":["p"]"#));
+}
+
+#[test]
+fn dates_come_with_the_folder() {
+    let (drive, server) = serve(vec![
+        ok(r#"{"id":"d","name":"D","mimeType":"application/vnd.google-apps.folder","createdTime":"2024-05-03T12:00:00.000Z","modifiedTime":"2025-06-04T12:00:00.000Z"}"#),
+        reply("404 Not Found", "", "{}"),
+    ]);
+    let (folder, dates) = drive.get_dated("d").unwrap().unwrap();
+    assert!(folder.is_folder() && dates == ["2024-05-03T12:00:00.000Z", "2025-06-04T12:00:00.000Z"]);
+    assert!(drive.get_dated("d").unwrap().is_none());
+    assert!(server.join().unwrap()[0].target().contains(",createdTime,modifiedTime"));
+}
+
+#[test]
+fn new_items_get_reserved_ids() {
+    let (drive, server) = serve(vec![ok(r#"{"ids":["x1","x2"]}"#), ok(FILE), ok(r#"{"ids":["x3"]}"#)]);
+    let ids = [drive.new_id().unwrap(), drive.new_id().unwrap()];
+    drive.create_folder(&ids[0], "d", "p").unwrap();
+    assert_eq!((ids.map(|id| id.len()), drive.new_id().unwrap().as_str()), ([2, 2], "x3"));
+    let seen = server.join().unwrap();
+    assert!(seen[0].line.starts_with("GET /drive/v3/files/generateIds?count=1000"));
+    assert!(seen[1].text().contains(r#""id":"x"#), "{}", seen[1].text());
 }
 
 #[test]
 fn rate_limited_create_is_repeated() {
     // Drive refused it outright, so there is no risk of a duplicate.
     let (drive, server) = serve(vec![reply("429 Slow", "", ""), ok(FILE)]);
-    assert_eq!(drive.create_folder("d", "p").unwrap().id, "f1");
+    assert_eq!(drive.create_folder("n1", "d", "p").unwrap().id, "f1");
     server.join().unwrap();
 }
 
 #[test]
-fn rate_limit_slows_down_every_transfer() {
-    let (mut drive, server) = serve(vec![reply("429 Slow", "", ""), ok(FILE), ok(FILE)]);
-    drive.pause = Duration::from_millis(400);
+fn only_the_refused_request_waits() {
+    let slow = r#"{"error":{"message":"Slow down.","errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+    let (mut drive, server) = serve(vec![reply("403 No", "", slow), ok(FILE), ok(FILE), ok(FILE)]);
+    let dir = tempfile::tempdir().unwrap();
+    (drive.pause, drive.log) = (Duration::from_millis(800), Some(dir.path().join("log")));
+    let begun = std::time::Instant::now();
     std::thread::scope(|s| {
-        s.spawn(|| drive.get("f1").unwrap());
-        std::thread::sleep(Duration::from_millis(150)); // the first is told to slow down
-        let begun = std::time::Instant::now();
+        let refused = s.spawn(|| { drive.get("f1").unwrap(); begun.elapsed() });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!drive.mood().refusing.is_zero());
         drive.get("f1").unwrap();
-        assert!(begun.elapsed() >= Duration::from_millis(150), "{:?}", begun.elapsed());
+        drive.get("f1").unwrap();
+        assert!(begun.elapsed() < Duration::from_millis(700), "the others go on");
+        assert!(drive.mood().refusing.is_zero());
+        assert!(refused.join().unwrap() >= Duration::from_millis(800));
     });
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.contains("GET: 1 refused") && log.contains("403 userRateLimitExceeded: Slow down."), "{log}");
     server.join().unwrap();
+}
+
+/// A connection that is used again and then dies without a word.
+#[test]
+fn a_dead_connection_does_not_hold_up_forever() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut drive = HttpDrive::with_base(Auth::fixed("secret"), &format!("http://{}", listener.local_addr().unwrap()));
+    (drive.pause, drive.patience) = (Duration::from_millis(1), Duration::from_millis(300));
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+        }
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{FILE}", FILE.len());
+        reader.get_mut().write_all(answer.as_bytes()).unwrap();
+        // Take the second request, but never answer.
+        let mut rest = Vec::new();
+        let _ = reader.read_to_end(&mut rest);
+        String::from_utf8_lossy(&rest).into_owned()
+    });
+    drive.get("f1").unwrap();
+    let begun = std::time::Instant::now();
+    assert!(matches!(drive.create_folder("n1", "new", "p"), Err(Error::Temporary(_))));
+    assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+    drop(drive);
+    assert!(server.join().unwrap().starts_with("POST"), "the connection was used again");
+}
+
+/// Many open connections die at once, as when the network changes.
+#[test]
+fn dead_connections_are_not_tried_one_after_another() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut drive = HttpDrive::with_base(Auth::fixed("secret"), &format!("http://{}", listener.local_addr().unwrap()));
+    (drive.pause, drive.patience) = (Duration::from_millis(1), Duration::from_millis(400));
+    let (dead, opened) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (died, count) = (dead.clone(), opened.clone());
+    std::thread::spawn(move || for stream in listener.incoming() {
+        let (old, died) = (!died.load(SeqCst), died.clone());
+        count.fetch_add(1, SeqCst);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream.unwrap());
+            loop {
+                let mut line = String::new();
+                while line.trim() != "" || line.is_empty() {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 { return }
+                }
+                if old && died.load(SeqCst) { continue } // never answers again
+                std::thread::sleep(Duration::from_millis(100));
+                let body = r#"{"startPageToken":"7"}"#;
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+    });
+    std::thread::scope(|s| for _ in 0..12 { s.spawn(|| drive.start_cursor().unwrap()); });
+    assert_eq!(opened.load(SeqCst), 12);
+    dead.store(true, SeqCst);
+    let begun = std::time::Instant::now();
+    assert_eq!(drive.start_cursor().unwrap(), "7");
+    assert!(begun.elapsed() < Duration::from_millis(900), "one dead connection, then a new one: {:?}", begun.elapsed());
 }
 
 #[test]
@@ -162,7 +259,7 @@ fn small_upload_sends_name_and_content() {
     let path = dir.path().join("a.txt");
     std::fs::write(&path, "hello\0world").unwrap();
     let (drive, server) = serve(vec![ok(FILE)]);
-    assert_eq!(drive.create_file(&path, "a.txt", "p").unwrap().id, "f1");
+    assert_eq!(drive.create_file("n1", &path, "a.txt", "p").unwrap().id, "f1");
     let seen = server.join().unwrap();
     assert!(seen[0].line.starts_with("POST /upload/drive/v3/files?"));
     let body = seen[0].text();
@@ -185,7 +282,11 @@ fn large_upload_resumes_where_drive_left_off() {
         more(9 * mb - 1),
         ok(FILE),
     ]);
+    let followed = Progress::new(Box::new(|_| ()), Box::new(|| (80, 24))).start("big", "big.bin", data.len() as u64);
+    carry(followed.clone());
     assert_eq!(drive.update_content("f1", &path).unwrap().id, "f1");
+    carry(None);
+    assert_eq!(followed.unwrap().done(), 9 * mb as u64, "progress follows what Drive confirmed");
     let seen = server.join().unwrap();
     assert!(seen[0].line.starts_with("PATCH /upload/drive/v3/files/f1?"));
     assert!(seen[3].headers.contains(&format!("content-range: bytes */{}", data.len())));
@@ -194,6 +295,36 @@ fn large_upload_resumes_where_drive_left_off() {
     stored.extend_from_slice(&seen[4].body);
     stored.extend_from_slice(&seen[5].body);
     assert!(stored == data, "pieces do not add up to the file");
+}
+
+/// Google may refuse a session once and then for good.
+#[test]
+fn a_refused_upload_session_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.bin");
+    let data: Vec<u8> = (0..6usize << 20).map(|i| (i / 1000) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let slow = r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#;
+    let first = format!("Range: bytes=0-{}\r\n", (4 << 20) - 1);
+    let (drive, server) = serve(vec![
+        reply("200 OK", "Location: {BASE}/one\r\n", ""), reply("308 Resume", &first, ""),
+        reply("403 No", "", slow), reply("403 No", "", slow), // the piece, and the question after it
+        reply("200 OK", "Location: {BASE}/two\r\n", ""), reply("308 Resume", &first, ""),
+        reply("403 No", "", slow), reply("308 Resume", &first, ""), // refused only for a moment
+        ok(FILE),
+    ]);
+    assert_eq!(drive.create_file("n1", &path, "big.bin", "p").unwrap().id, "f1");
+    let seen = server.join().unwrap();
+    assert!(seen[3].line.starts_with("PUT /one") && seen[5].line.starts_with("PUT /two"));
+    assert!([&seen[5].body[..], &seen[8].body[..]].concat() == data, "the second session holds the whole file");
+
+    let mut always = Vec::new();
+    for _ in 0..4 {
+        always.extend([reply("200 OK", "Location: {BASE}/x\r\n", ""), reply("403 No", "", slow), reply("403 No", "", slow)]);
+    }
+    let (drive, server) = serve(always);
+    assert!(matches!(drive.create_file("n1", &path, "big.bin", "p"), Err(Error::Item(_))), "affects this file only");
+    server.join().unwrap();
 }
 
 #[test]

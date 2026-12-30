@@ -103,6 +103,20 @@ pub fn rekey(entries: &mut Entries, old_key: &str, new_rel: &str) {
     }
 }
 
+/// Move an entry and everything below it to another key. `rel` is its new path on
+/// that side, or None if it stays where it is there.
+pub fn shift(entries: &mut Entries, old_key: &str, new_key: &str, rel: Option<&str>) {
+    let Some(top) = entries.get(old_key).map(|e| e.rel.clone()) else { return };
+    let moved: Vec<(String, Entry)> =
+        keys_under(entries, old_key).into_iter().filter_map(|k| entries.remove(&k).map(|e| (k, e))).collect();
+    for (key, mut e) in moved {
+        if let (Some(rel), Some(rest)) = (rel, e.rel.strip_prefix(&top)) {
+            e.rel = format!("{rel}{rest}");
+        }
+        entries.insert(format!("{new_key}{}", &key[old_key.len()..]), e);
+    }
+}
+
 /// Shell-style matching: `*`, `?`, `[abc]`, `[!abc]`. `*` also matches `/`.
 pub fn glob(pattern: &str, text: &str) -> bool {
     if !pattern.contains(['*', '?', '[']) {
@@ -164,14 +178,18 @@ fn match_one<T: Copy + PartialOrd + From<u8>>(p: &[T], at: usize, c: T) -> Optio
     (found != negate).then_some(start + len + 2)
 }
 
-/// Is this path, given as a key, ignored?
+/// Is this path, given as a key, ignored? The last pattern that fits decides.
 pub fn ignored(key: &str, patterns: &[String]) -> bool {
     let name = name_of(key);
-    patterns.iter().any(|p| glob(p, name) || (name.len() < key.len() && glob(p, key)))
+    let fits = |p: &str| glob(p, name) || (name.len() < key.len() && glob(p, key));
+    patterns.iter().rev().find_map(|p| match p.strip_prefix('!') {
+        Some(p) => fits(p).then_some(false),
+        None => fits(p).then_some(true),
+    }).unwrap_or(false)
 }
 
-/// Read the rules in a .driveignore file. None if there is no such file.
-pub fn load_patterns(root: &Path, extra: &[String]) -> Result<Option<Vec<String>>> {
+/// The text of the .driveignore file. None if there is no such file.
+pub fn read_rules(root: &Path) -> Result<Option<String>> {
     let path = root.join(IGNORE_FILE);
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -180,25 +198,28 @@ pub fn load_patterns(root: &Path, extra: &[String]) -> Result<Option<Vec<String>
         }
         _ => {}
     }
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| Error::fatal(format!("Cannot read {IGNORE_FILE}: {e}")))?;
-    parse_patterns(&text, extra).map(Some)
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        text => text.map(Some).map_err(|e| Error::fatal(format!("Cannot read {IGNORE_FILE}: {e}"))),
+    }
 }
 
-/// One pattern per line. The only rule not in the file is for our own
-/// unfinished downloads, which must never be uploaded.
-pub fn parse_patterns(text: &str, extra: &[String]) -> Result<Vec<String>> {
-    let mut patterns = vec![format!("{TEMP_PREFIX}*")];
-    patterns.extend_from_slice(extra);
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('!') {
-            return Err(Error::fatal(format!("{IGNORE_FILE}: '!' patterns are not supported: {line}")));
-        }
-        if !line.is_empty() && !line.starts_with('#') {
-            patterns.push(line.to_string());
-        }
-    }
-    Ok(patterns.iter().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()).map(key_of).collect())
+/// The patterns in a .driveignore file, one per line.
+pub fn rules_in(text: &str) -> impl Iterator<Item = &str> {
+    text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// All patterns, the most important last: those of .driveignore, then `extra`, then our
+/// own. Unfinished downloads must never be uploaded. The settings and the rules
+/// belong to this computer: nobody who can write to the Drive folder may change
+/// them, or secret files could be uploaded.
+pub fn all_patterns(rules: &str, extra: &[String]) -> Vec<String> {
+    let own = [format!("{TEMP_PREFIX}*"), crate::config::FILE.into(), IGNORE_FILE.into()];
+    rules_in(rules).chain(extra.iter().chain(&own).map(String::as_str)).filter_map(|line| {
+        let (not, name) = line.strip_prefix('!').map_or(("", line), |rest| ("!", rest));
+        let name = name.trim().trim_matches('/');
+        (!name.is_empty()).then(|| format!("{not}{}", key_of(name)))
+    }).collect()
 }
 
 /// Random hexadecimal text.
@@ -225,6 +246,22 @@ mod tests {
         }
         for (p, t) in [("*.log", "a.logs"), ("[!a]1", "a1"), ("?", ""), (".env", ".envrc"), ("[a-c]1", "d1")] {
             assert!(!glob(p, t), "{p} should not match {t}");
+        }
+    }
+
+    #[test]
+    fn the_last_pattern_that_fits_decides() {
+        let all = |rules: &str, extra: &[&str]| all_patterns(rules, &extra.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        for (rules, extra, key, expected) in [
+            ("node_modules\n", vec![], "a/node_modules", true),
+            ("node_modules/\n", vec!["!node_modules"], "node_modules", false),
+            ("node_modules", vec!["!Node_Modules/", "node_modules"], "node_modules", true),
+            ("!a.log\n*.log", vec![], "a.log", true), ("*.log\n!a.log", vec![], "a.log", false), ("*.log\n!a.log", vec![], "b.log", true),
+            ("# x\n!\n/", vec!["", "! "], "x", false), ("*\n!docs/a", vec![], "docs/a", false),
+            ("!.drive\n!.driveignore", vec!["!.drive*", "!.gdrive-sync-1"], ".drive", true),
+            ("", vec!["!.drive*"], ".driveignore", true), ("", vec!["!.gdrive*"], "a/.gdrive-sync-1", true),
+        ] {
+            assert_eq!(ignored(key, &all(rules, &extra)), expected, "{rules:?} {extra:?} {key}");
         }
     }
 

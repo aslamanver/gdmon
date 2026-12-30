@@ -20,7 +20,7 @@ fn start() -> (tempfile::TempDir, PathBuf, Watcher) {
 }
 
 fn noticed(watcher: &mut Watcher, seconds: u64) -> bool {
-    let patterns = ["node_modules".to_string(), ".gdrive-sync-*".to_string()];
+    let patterns = ["node_modules".to_string(), ".gdrive-sync-*".to_string(), ".driveignore".to_string()];
     watcher.wait(Instant::now() + Duration::from_secs(seconds), &patterns).unwrap()
 }
 
@@ -49,8 +49,13 @@ fn ignored_files_and_reading_are_not_changes() {
     let (_tmp, root, mut watcher) = start();
     fs::write(root.join("node_modules/x"), "1").unwrap();
     fs::write(root.join(".gdrive-sync-abc"), "1").unwrap();
+    fs::write(root.join("sub/.driveignore"), "1").unwrap();
     fs::read(root.join("old")).unwrap();
     assert!(!noticed(&mut watcher, 2));
+    fs::write(root.join(".driveignore"), "x").unwrap();
+    assert!(noticed(&mut watcher, 10), "not synced, but it says what is ignored");
+    fs::remove_file(root.join(".driveignore")).unwrap();
+    assert!(noticed(&mut watcher, 10));
 }
 
 #[test]

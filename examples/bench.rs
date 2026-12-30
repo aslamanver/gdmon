@@ -2,9 +2,11 @@
 //!
 //! Run: cargo run --release --example bench
 
+use gdrive_sync::config::Direction;
 use gdrive_sync::drive::{Changes, Drive, Meta, Update, FOLDER};
 use gdrive_sync::error::Result;
 use gdrive_sync::local::{md5_of, Local};
+use gdrive_sync::progress::Progress;
 use gdrive_sync::remote::Remote;
 use gdrive_sync::state::State;
 use gdrive_sync::sync::{Options, Sync};
@@ -22,10 +24,10 @@ const PACKAGES: usize = 2000;
 struct Memory(Mutex<(BTreeMap<String, Meta>, HashMap<String, Vec<String>>)>);
 
 impl Memory {
-    fn add(&self, name: &str, parent: &str, md5: Option<String>, size: u64) -> Meta {
+    fn add(&self, id: &str, name: &str, parent: &str, md5: Option<String>, size: u64) -> Meta {
         let mut all = self.0.lock().unwrap();
         let mime = if md5.is_some() { "text/plain" } else { FOLDER };
-        let meta = Meta { id: format!("1AbCdEfGhIjKlMnOpQrStUvW{:09}", all.0.len()), name: name.into(), mime: mime.into(),
+        let meta = Meta { id: id.into(), name: name.into(), mime: mime.into(),
                           md5, size, parents: vec![parent.into()], trashed: false };
         all.0.insert(meta.id.clone(), meta.clone());
         all.1.entry(parent.into()).or_default().push(meta.id.clone());
@@ -59,9 +61,13 @@ impl Drive for Memory {
     }
     fn start_cursor(&self) -> Result<String> { Ok("0".into()) }
     fn changes(&self, _: &str) -> Result<Changes> { Ok(Changes { cursor: "0".into(), ..Changes::default() }) }
-    fn create_folder(&self, name: &str, parent: &str) -> Result<Meta> { Ok(self.add(name, parent, None, 0)) }
-    fn create_file(&self, path: &Path, name: &str, parent: &str) -> Result<Meta> {
-        Ok(self.add(name, parent, Some(md5_of(path)?), 1))
+    fn new_id(&self) -> Result<String> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        Ok(format!("1AbCdEfGhIjKlMnOpQrStUvW{:09}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    }
+    fn create_folder(&self, id: &str, name: &str, parent: &str) -> Result<Meta> { Ok(self.add(id, name, parent, None, 0)) }
+    fn create_file(&self, id: &str, path: &Path, name: &str, parent: &str) -> Result<Meta> {
+        Ok(self.add(id, name, parent, Some(md5_of(path)?), 1))
     }
     fn update_content(&self, id: &str, path: &Path) -> Result<Meta> {
         let mut all = self.0.lock().unwrap();
@@ -118,10 +124,16 @@ fn main() {
     let start = |drive: &Arc<Memory>| Sync::new(
         Local::new(&root, &top.join("recovery"), Duration::ZERO).unwrap(), Remote::new(drive.clone(), "ROOT"),
         State::open(&top.join("state.sqlite3"), true).unwrap(),
-        Options { apply: true, delete: true, ignore: vec![], resolve: vec![], parallel: 16, delete_wait: Duration::ZERO,
+        Options { apply: true, direction: Default::default(), delete: true, ignore: vec![], resolve: vec![], parallel: 16, delete_wait: Duration::ZERO,
                   confirm: Box::new(|_, _| true), out: Box::new(|_| ()) });
 
     let mut sync = start(&drive);
+    if std::env::var_os("WINDOW").is_some() { // with the progress display, drawn into nothing
+        let mut progress = Progress::new(Box::new(|text| { std::hint::black_box(text); }), Box::new(|| (200, 60)));
+        progress.color = true;
+        progress.window = Some(Box::new(|_| ()));
+        sync.progress = Some(progress);
+    }
     phase("first sync, everything is new", || finish(&mut sync));
     phase("scan, nothing changed", || finish(&mut sync));
     fs::write(root.join("node_modules/package-7/lib/File-1.js"), "edited").unwrap();
@@ -143,6 +155,13 @@ fn main() {
     let _ = watcher.wait(Instant::now(), &[]);
     phase("idle for 10 s", || watcher.wait(Instant::now() + Duration::from_secs(10), &[]).unwrap());
     drop(watcher);
+    let list = top.join("drive-cache");
+    sync.remote.remember(list.clone(), true);
+    phase("save the list of Drive", || sync.remote.save());
+    println!("{:<34} {:>8.1} MB", "", fs::metadata(&list).unwrap().len() as f64 / 1e6);
+    drop(sync);
+    let mut sync = start(&drive);
+    phase("read the list of Drive", || sync.remote.remember(list, true));
     drop(sync);
     let mut sync = phase("restart: open state", || start(&drive));
     phase("restart: first scan", || finish(&mut sync));
@@ -150,4 +169,18 @@ fn main() {
     fs::remove_file(top.join("state.sqlite3")).unwrap();
     let mut sync = start(&drive);
     phase("both sides equal, no saved state", || finish(&mut sync));
+    drop(sync);
+    for (what, direction) in [("download only, all left alone", Direction::Download), ("back to both", Direction::Both)] {
+        // Nothing of it is on the other side.
+        let mut sync = Sync::new(
+            Local::new(&root, &top.join("recovery"), Duration::ZERO).unwrap(), Remote::new(Arc::new(Memory::default()), "ROOT"),
+            State::open(&top.join("other.sqlite3"), true).unwrap(),
+            Options { apply: true, direction, delete: true, ignore: vec![], resolve: vec![], parallel: 16, delete_wait: Duration::ZERO,
+                      confirm: Box::new(|_, _| true), out: Box::new(|_| ()) });
+        phase(what, || finish(&mut sync));
+        if direction == Direction::Download {
+            assert_eq!(sync.problems, 0);
+            phase("again", || finish(&mut sync));
+        }
+    }
 }

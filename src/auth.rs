@@ -92,29 +92,43 @@ impl Auth {
 
     /// Reuse or refresh the saved login; open the browser only if needed.
     pub fn login(client: &Client, token_path: &Path, force: bool) -> Result<Self> {
-        let client = &client.data;
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
         if !force && token_path.is_file() {
-            let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(token_path)?).unwrap_or_default();
-            // Never reuse a login for a different client or different access.
-            if saved["client_id"] == client["client_id"] && saved["scopes"] == json!([SCOPE])
-                && !text(&saved, "refresh_token").is_empty()
-            {
-                if saved.as_object_mut().is_some_and(|s| s.remove("client_secret").is_some()) {
-                    save(&saved, token_path)?; // older versions kept a copy here
-                }
-                let auth = Auth { agent: agent.clone(), client: client.clone(), path: Some(token_path.into()), token: Mutex::new(saved) };
+            if let Some(auth) = Self::saved(client, token_path)? {
                 match auth.token() {
-                    Err(Error::Auth(_)) => println!("Saved authorization expired or was revoked."),
+                    Err(Error::Auth(_)) => println!("Your Google sign-in has expired. Please sign in again."),
                     other => return other.map(|_| auth),
                 }
             } else {
-                println!("Saved Google login does not fit; authorization is required.");
+                println!("You need to sign in to Google again.");
             }
         }
+        let (client, agent) = (&client.data, Self::agent());
         let token = browser_login(&agent, client)?;
         save(&token, token_path)?;
         Ok(Auth { agent, client: client.clone(), path: Some(token_path.into()), token: Mutex::new(token) })
+    }
+
+    /// The saved login, without asking Google whether it is still good. None if there
+    /// is none for this client and this access.
+    pub fn saved(client: &Client, token_path: &Path) -> Result<Option<Self>> {
+        let client = &client.data;
+        let text_of_file = match std::fs::read_to_string(token_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let mut saved: Value = serde_json::from_str(&text_of_file).unwrap_or_default();
+        // Never reuse a login for a different client or different access.
+        if saved["client_id"] != client["client_id"] || saved["scopes"] != json!([SCOPE]) || text(&saved, "refresh_token").is_empty() {
+            return Ok(None);
+        }
+        if saved.as_object_mut().is_some_and(|s| s.remove("client_secret").is_some()) {
+            save(&saved, token_path)?; // older versions kept a copy here
+        }
+        Ok(Some(Auth { agent: Self::agent(), client: client.clone(), path: Some(token_path.into()), token: Mutex::new(saved) }))
+    }
+
+    fn agent() -> ureq::Agent {
+        ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build()
     }
 
     fn lock(&self) -> MutexGuard<'_, Value> {
@@ -142,7 +156,7 @@ impl Auth {
 
     fn renew(&self, token: &mut Value) -> Result<()> {
         if text(token, "refresh_token").is_empty() {
-            return Err(Error::Auth("Google login is no longer valid".into()));
+            return Err(Error::Auth("Your Google sign-in is no longer valid".into()));
         }
         let fresh = token_request(&self.agent, text(&self.client, "token_uri"), &[
             ("grant_type", "refresh_token"), ("refresh_token", text(token, "refresh_token")),
@@ -164,7 +178,7 @@ fn token_request(agent: &ureq::Agent, url: &str, form: &[(&str, &str)]) -> Resul
     }
     match agent.post(url).send_form(form) {
         Ok(response) => {
-            let value: Value = response.into_json().map_err(|_| Error::Temporary("unreadable login reply".into()))?;
+            let value: Value = response.into_json().map_err(|_| Error::Temporary("unreadable sign-in reply".into()))?;
             if text(&value, "access_token").is_empty() {
                 return Err(Error::fatal("Google returned no access token"));
             }
@@ -174,12 +188,12 @@ fn token_request(agent: &ureq::Agent, url: &str, form: &[(&str, &str)]) -> Resul
             let body: Value = response.into_json().unwrap_or_default();
             let reason = text(&body, "error").to_string();
             Err(if reason == "invalid_grant" {
-                Error::Auth("Google login is no longer valid".into())
+                Error::Auth("Your Google sign-in is no longer valid".into())
             } else {
-                Error::fatal(format!("Google refused the login: {reason} (HTTP {status})"))
+                Error::fatal(format!("Google refused the sign-in: {reason} (HTTP {status})"))
             })
         }
-        Err(ureq::Error::Status(status, _)) => Err(Error::Temporary(format!("login server error {status}"))),
+        Err(ureq::Error::Status(status, _)) => Err(Error::Temporary(format!("Google sign-in server error {status}"))),
         Err(ureq::Error::Transport(e)) => Err(Error::Temporary(e.kind().to_string())),
     }
 }
@@ -196,7 +210,7 @@ fn browser_login(agent: &ureq::Agent, client: &Value) -> Result<Value> {
         ("code_challenge", &challenge), ("code_challenge_method", "S256"),
     ]).expect("constant URL");
 
-    println!("Opening browser for Google authorization. If it does not open, visit:\n{url}");
+    println!("Opening your browser to sign in to Google. If it doesn't open, visit:\n{url}");
     let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(url.as_str()).status();
 
@@ -218,7 +232,7 @@ fn browser_login(agent: &ureq::Agent, client: &Value) -> Result<Value> {
         ("code_verifier", &verifier),
     ])?;
     if !text(&reply, "scope").split(' ').any(|s| s == SCOPE) {
-        return Err(Error::fatal("Drive access was not granted; tick the Drive box when logging in"));
+        return Err(Error::fatal("Google Drive access was not allowed. Tick the Drive box when you sign in"));
     }
     Ok(json!({
         "token": reply["access_token"], "refresh_token": reply["refresh_token"],
@@ -240,8 +254,8 @@ fn read_callback(mut stream: TcpStream, state: &str) -> Option<Result<String>> {
     }
     let answer = parse_callback(&String::from_utf8_lossy(&request), state);
     let message = match &answer {
-        Some(Ok(_)) => "Login finished. You can close this tab.",
-        Some(Err(_)) => "Login failed. See the terminal.",
+        Some(Ok(_)) => "You're signed in. You can close this tab.",
+        Some(Err(_)) => "Sign-in failed. See the terminal.",
         None => "Nothing here.",
     };
     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
@@ -257,7 +271,7 @@ fn parse_callback(request: &str, state: &str) -> Option<Result<String>> {
         return None;
     }
     if let Some(error) = get("error") {
-        return Some(Err(Error::fatal(format!("Google login was not completed: {error}"))));
+        return Some(Err(Error::fatal(format!("Google sign-in was not completed: {error}"))));
     }
     get("code").map(Ok)
 }

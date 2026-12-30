@@ -3,6 +3,7 @@
 
 # Your files, not part of the app
 /sync-test/
+/sync-test-2/
 /archives/
 
 # Shortcut to ~/.gdrive-sync, where the login and sync state are kept
@@ -17,3 +18,4 @@ token.json
 
 # macOS
 .DS_Store
+/backup/

@@ -1,0 +1,1027 @@
+//! A progress display that stays in place at the bottom of the terminal.
+
+use crate::config::Direction;
+use crate::error::check_stop;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Files larger than this get a line of their own.
+pub const LARGE: u64 = 5 * 1024 * 1024;
+/// How many of them to show at once.
+const SHOWN: usize = 3;
+/// Refusals are normal and pass quickly; mention only longer ones.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// Time between redraws.
+pub const REDRAW: Duration = Duration::from_millis(200);
+/// Speed is measured over this much time.
+const WINDOW: Duration = Duration::from_secs(120);
+/// So many items are named instead of counted, and get no display.
+const FEW: usize = 5;
+/// Transfers of more items than this, or of large files, get a full window.
+const MANY: usize = 100;
+/// The speed of the connection is measured over this much time.
+const TRAFFIC: Duration = Duration::from_secs(8);
+/// Say so if nothing arrives for this long.
+const QUIET: Duration = Duration::from_secs(20);
+
+/// A large file on its way.
+pub struct Moving {
+    name: String,
+    size: u64,
+    done: AtomicU64,
+}
+
+impl Moving {
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed).min(self.size)
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Moving>>> = const { RefCell::new(None) };
+}
+
+/// Say which large file, if any, this thread transfers from now on.
+pub fn carry(file: Option<Arc<Moving>>) {
+    CURRENT.with(|current| *current.borrow_mut() = file);
+}
+
+/// So many bytes of this thread's file have been transferred.
+pub fn moved(bytes: u64) {
+    CURRENT.with(|current| {
+        if let Some(file) = &*current.borrow() {
+            file.done.store(bytes, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Files, folders and bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Tally {
+    pub files: usize,
+    pub folders: usize,
+    pub bytes: u64,
+}
+
+impl Tally {
+    pub fn add(&mut self, folder: bool, bytes: u64) {
+        if folder { self.folders += 1 } else { self.files += 1 }
+        self.bytes += bytes;
+    }
+    fn items(&self) -> usize {
+        self.files + self.folders
+    }
+    fn plus(self, other: Tally) -> Tally {
+        Tally { files: self.files + other.files, folders: self.folders + other.folders, bytes: self.bytes + other.bytes }
+    }
+    /// "1,234 files", or folders if there are no files.
+    fn text(&self) -> String {
+        let (n, what) = if self.files > 0 { (self.files, "file") } else { (self.folders, "folder") };
+        format!("{} {what}{}", grouped(n), if n == 1 { "" } else { "s" })
+    }
+}
+
+/// What was done, and what the last look at both sides found left to do.
+#[derive(Default)]
+struct Side {
+    done: Tally,
+    total: Tally,
+    /// The first few names.
+    names: Vec<String>,
+}
+
+/// How Google treats us at the moment.
+#[derive(Clone, Default)]
+pub struct Mood {
+    pub limited: bool,
+    /// How long nothing at all has been accepted.
+    pub refusing: Duration,
+    /// Bytes sent and received so far.
+    pub sent: u64,
+    pub received: u64,
+    /// What went wrong, if anything.
+    pub trouble: Option<String>,
+}
+
+/// Codes for the colors of a line.
+const PLAIN: &str = "";
+const BOLD: &str = "1";
+pub const GREEN: &str = "32";
+pub const YELLOW: &str = "33";
+/// A grey of its own, because many terminals make "faint" text hard to read.
+const GREY: &str = "38;5;247";
+
+/// Whose files these are and where, shown at the top of the window.
+#[derive(Default)]
+pub struct About {
+    pub account: String,
+    pub local: String,
+    /// The name of the Drive folder, until its whole path is known.
+    pub remote: String,
+    pub path: Arc<OnceLock<String>>,
+    pub direction: Direction,
+    /// Are deletions synced too?
+    pub deletions: bool,
+}
+
+/// A line for something that takes a while, with a sign that turns.
+struct Waiting {
+    text: String,
+    /// When it began, if that is shown.
+    time: Option<String>,
+    /// How far the sign has turned; None once the line is gone.
+    turns: Arc<(Mutex<Option<usize>>, Condvar)>,
+}
+
+const SIGNS: [char; 4] = ['|', '/', '-', '\\'];
+/// Time between turns.
+const TURN: Duration = Duration::from_millis(120);
+
+/// Turn the sign, in a thread of its own because the others wait for Drive.
+fn turn(turns: &(Mutex<Option<usize>>, Condvar), sign: impl Fn(usize) -> String, write: fn(&str)) {
+    let (state, ended) = turns;
+    let mut now = state.lock().unwrap();
+    loop {
+        now = ended.wait_timeout(now, TURN).unwrap().0;
+        let Some(n) = now.as_mut() else { return };
+        *n += 1;
+        write(&sign(*n)); // still locked: never after the line is gone
+    }
+}
+
+/// Columns for the labels above the bar.
+pub const LABEL: usize = 14;
+
+impl About {
+    pub fn lines(&self) -> Vec<(&'static str, String)> {
+        let remote = self.path.get().unwrap_or(&self.remote);
+        let (direction, deletions) = match self.direction {
+            Direction::Both => (None, "synced both ways"),
+            Direction::Upload => (Some("upload only, local files are never changed"), "synced to Drive"),
+            Direction::Download => (Some("download only, Drive is never changed"), "synced from Drive"),
+        };
+        let deletions = if self.deletions { deletions } else { "not synced" };
+        let mut lines = vec![("Signed in as", clean(&self.account)), ("Local folder", clean(&self.local)),
+         ("Drive folder", clean(remote))];
+        lines.extend(direction.map(|text| ("Direction", text.into())));
+        lines.push(("Deletions", deletions.into()));
+        lines
+    }
+}
+
+pub struct Progress {
+    write: Box<dyn FnMut(&str)>,
+    /// Columns and rows of the terminal.
+    screen: Box<dyn Fn() -> (usize, usize)>,
+    pub color: bool,
+    /// Opens and closes a full window for long transfers, if there may be one.
+    pub window: Option<Box<dyn FnMut(bool)>>,
+    is_open: bool,
+    pub about: Option<About>,
+    waiting: Option<Waiting>,
+    /// Draws from another thread, if signs may turn.
+    pub turn: Option<fn(&str)>,
+    /// Ignores the keys that are pressed, which would push the line out of place.
+    pub quiet: Option<fn(bool)>,
+    /// The title now, and the short news that belong in it.
+    title: String,
+    news: String,
+    /// When all will be done, as shown.
+    end: Option<Instant>,
+    /// Messages to print once the window is closed.
+    held: Vec<String>,
+    up: Side,
+    down: Side,
+    /// Files and folders that were in sync before, if the display counts them.
+    before: Option<Tally>,
+    large: Vec<(String, Arc<Moving>)>,
+    /// The file started last.
+    current: String,
+    since: Option<Instant>,
+    /// When something last arrived, and how many bytes were on their way.
+    active: (Option<Instant>, u64),
+    /// Time, items and bytes at recent moments.
+    samples: VecDeque<(Instant, f64, u64)>,
+    /// Time, and bytes sent and received, at recent moments.
+    traffic: VecDeque<(Instant, u64, u64)>,
+    drawn: Option<Instant>,
+    /// Lines on the screen now.
+    lines: usize,
+}
+
+impl Progress {
+    pub fn new(write: Box<dyn FnMut(&str)>, screen: Box<dyn Fn() -> (usize, usize)>) -> Self {
+        Progress {
+            write, screen, color: false, window: None, is_open: false, about: None, waiting: None, turn: None, quiet: None, title: String::new(), news: String::new(), end: None, held: Vec::new(), traffic: VecDeque::new(), up: Side::default(), down: Side::default(), before: None, large: Vec::new(),
+            current: String::new(), since: None, active: (None, 0), samples: VecDeque::new(), drawn: None, lines: 0,
+        }
+    }
+
+    /// Go on with this much left to upload and download, while so much is in
+    /// sync, including what was done since the start.
+    pub fn expect(&mut self, up: Tally, down: Tally, synced: Tally) {
+        (self.up.total, self.down.total) = (self.up.done.plus(up), self.down.done.plus(down));
+        let (done, total) = self.sums();
+        if total.items() > 0 {
+            self.since.get_or_insert_with(Instant::now);
+            self.active.0 = Some(Instant::now());
+        }
+        let before = Tally {
+            files: synced.files.saturating_sub(done.files), folders: synced.folders.saturating_sub(done.folders), bytes: 0,
+        };
+        // Count the whole folder during a large upload, so that a restart goes on
+        // where it was. For a few files that would always say 99%.
+        if self.before.is_some() || total.files >= 1000 || total.files * 10 >= before.files + total.files {
+            self.before = Some(before);
+        }
+    }
+
+    /// Start a transfer. Large files are followed on the way.
+    pub fn start(&mut self, key: &str, rel: &str, size: u64) -> Option<Arc<Moving>> {
+        self.current.clear();
+        self.current.push_str(rel);
+        (size > LARGE).then(|| {
+            let name = clean(rel.rsplit('/').next().unwrap_or(rel));
+            let file = Arc::new(Moving { name, size, done: AtomicU64::new(0) });
+            self.large.push((key.into(), file.clone()));
+            file
+        })
+    }
+
+    /// A transfer has ended, well or not.
+    pub fn end(&mut self, key: &str) {
+        self.large.retain(|(k, _)| k != key);
+    }
+
+    pub fn done(&mut self, upload: bool, folder: bool, rel: &str, bytes: u64) {
+        let now = Instant::now();
+        self.since.get_or_insert(now);
+        self.active.0 = Some(now);
+        let side = if upload { &mut self.up } else { &mut self.down };
+        side.done.add(folder, bytes);
+        // More may arrive than was expected, but never show more than 100%.
+        side.total.files = side.total.files.max(side.done.files);
+        side.total.folders = side.total.folders.max(side.done.folders);
+        if side.names.len() <= FEW {
+            side.names.push(clean(rel) + if folder { "/" } else { "" });
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sums().0.items() == 0
+    }
+
+    /// What was done, and all there is to do.
+    fn sums(&self) -> (Tally, Tally) {
+        (self.up.done.plus(self.down.done), self.up.total.plus(self.down.total))
+    }
+
+    /// Draw again if it is time to.
+    pub fn draw(&mut self, mood: impl FnOnce() -> Mood) {
+        let now = Instant::now();
+        // A few small files are done before anyone could read this.
+        if self.drawn.is_some_and(|t| now - t < REDRAW) || (self.sums().1.items() <= FEW && self.large.is_empty()) {
+            return;
+        }
+        self.drawn = Some(now);
+        self.still();
+        let (columns, rows) = (self.screen)();
+        if !self.is_open && (self.sums().1.items() > MANY || !self.large.is_empty()) {
+            if let Some(window) = &mut self.window {
+                if self.lines > 0 {
+                    (self.write)(&format!("\r\x1b[{}A\x1b[J", self.lines));
+                    self.lines = 0;
+                }
+                window(true);
+                self.is_open = true;
+            }
+        }
+        let text = if self.is_open { self.full(now, columns, rows, mood()) } else { self.inline(now, columns, rows, mood()) };
+        (self.write)(&text);
+    }
+
+    /// The display below what was printed before.
+    fn inline(&mut self, now: Instant, columns: usize, rows: usize, mood: Mood) -> String {
+        let mut lines = self.render(now, columns, mood);
+        shorten(&mut lines, rows.saturating_sub(1));
+        let mut text = self.back();
+        for (color, line) in &lines {
+            text += &self.paint(color, line);
+            text += "\x1b[K\n";
+        }
+        self.lines = lines.len();
+        text + "\x1b[J"
+    }
+
+    /// The display in the middle of an empty window.
+    fn full(&mut self, now: Instant, columns: usize, rows: usize, mood: Mood) -> String {
+        let width = columns.min(72);
+        let mut lines = self.render(now, width, mood);
+        let foot = if check_stop().is_err() { "Stopping, finishing the current files (Ctrl+C again: at once)" } else { "Press Ctrl+C to stop" };
+        let edge = bar_width(width) + 2;
+        lines.push((PLAIN, String::new()));
+        lines.push((GREY, cut(&format!("{foot:>edge$}"), columns.saturating_sub(1))));
+        // First to go if there is no room.
+        let about = self.about(width);
+        if about.len() + lines.len() <= rows {
+            lines.splice(0..0, about);
+        }
+        shorten(&mut lines, rows);
+        let (left, top) = (" ".repeat((columns - width) / 2), (rows.saturating_sub(lines.len())) / 2);
+        let title = if check_stop().is_err() { "Stopping" } else { &self.news };
+        let mut text = String::new();
+        if title != self.title {
+            text = format!("\x1b]0;{title}\x07");
+            self.title = title.into();
+        }
+        text += "\x1b[H";
+        for row in 0..rows {
+            if row > 0 {
+                text += "\r\n";
+            }
+            if let Some((color, line)) = row.checked_sub(top).and_then(|i| lines.get(i)) {
+                text += &left;
+                text += &self.paint(color, line);
+            }
+            text += "\x1b[K";
+        }
+        text
+    }
+
+    fn about(&self, columns: usize) -> Vec<(&'static str, String)> {
+        let Some(about) = &self.about else { return Vec::new() };
+        about.lines().into_iter().map(|(label, text)| {
+            let text = tail(&text, bar_width(columns).saturating_sub(LABEL));
+            (GREY, cut(&format!("  {label:<LABEL$}{text}"), columns.saturating_sub(1)))
+        }).collect()
+    }
+
+    fn paint(&self, color: &str, line: &str) -> String {
+        if self.color && !color.is_empty() { format!("\x1b[{color}m{line}\x1b[0m") } else { line.to_string() }
+    }
+
+    /// While the window is open, keep a message for later. Otherwise return it.
+    pub fn hold(&mut self, text: &str) -> bool {
+        if self.is_open {
+            self.held.push(text.into());
+        }
+        self.is_open
+    }
+
+    /// Move to the first line of the display.
+    fn back(&self) -> String {
+        if self.lines > 0 { format!("\r\x1b[{}A", self.lines) } else { String::new() }
+    }
+
+    /// Clear the display, so that something else can be printed: first of all the
+    /// messages returned.
+    #[must_use]
+    pub fn hide(&mut self) -> Vec<String> {
+        self.still();
+        if self.is_open {
+            if let Some(window) = &mut self.window {
+                window(false);
+            }
+            (self.is_open, self.drawn) = (false, None);
+            self.title.clear();
+        } else if self.lines > 0 {
+            let text = self.back() + "\x1b[J";
+            (self.write)(&text);
+            (self.lines, self.drawn) = (0, None);
+        }
+        std::mem::take(&mut self.held)
+    }
+
+    /// End the display and sum up what was done, if anything. `attention`: how many
+    /// items still have a problem that was listed before. The display must be
+    /// hidden before.
+    pub fn finish(&mut self, all_done: bool, attention: usize) -> Option<String> {
+        let (up, down) = (std::mem::take(&mut self.up), std::mem::take(&mut self.down));
+        let took = self.since.take().map_or(0, |t| t.elapsed().as_secs());
+        (self.before, self.active, self.end) = (None, (None, 0), None);
+        self.large.clear();
+        self.samples.clear();
+        self.traffic.clear();
+        self.drawn = None;
+        let items = up.done.items() + down.done.items();
+        if items == 0 {
+            return None;
+        }
+        let sides = [("uploaded", &up), ("downloaded", &down)];
+        let sides = sides.iter().filter(|(_, side)| side.done.items() > 0);
+        let mut text = if items <= FEW {
+            let parts: Vec<String> = sides.map(|(verb, side)| format!("{verb} {}", side.names.join(", "))).collect();
+            format!("✓ {}", capital(&parts.join("; ")))
+        } else {
+            let parts: Vec<String> = sides.map(|(verb, side)| format!("{} {verb}", side.done.text())).collect();
+            let bytes = up.done.bytes + down.done.bytes;
+            let size = if bytes > 0 { format!(" ({})", size(bytes)) } else { String::new() };
+            format!("✓ {}{} in {}{size}", if all_done { "All done. " } else { "" }, parts.join(", "), time(took))
+        };
+        if attention > 0 && items > FEW {
+            text += &format!("\n  {} item{} attention (listed before)", grouped(attention), if attention == 1 { " still needs" } else { "s still need" });
+        }
+        Some(if self.color { format!("\x1b[{GREEN}m{text}\x1b[0m") } else { text })
+    }
+
+    /// A list of what needs attention: names and reasons.
+    pub fn problems(&self, title: &str, items: &[(String, String)]) -> String {
+        let mut text = self.paint(YELLOW, &format!("! {title}:"));
+        for (name, reason) in items {
+            text += &format!("\n    {}: {}", clean(name), clean(reason));
+        }
+        text
+    }
+
+    /// Show a line until there is something else to show.
+    pub fn meanwhile(&mut self, text: &str, timed: bool) {
+        if self.is_open || self.waiting.as_ref().is_some_and(|w| w.text == text) {
+            return;
+        }
+        let before = self.stop_turning();
+        let time = timed.then(|| {
+            before.as_ref().and_then(|w| w.time.clone()).unwrap_or_else(|| chrono::Local::now().format("%H:%M").to_string())
+        });
+        let turned = before.map_or(0, |w| w.turns.0.lock().unwrap().take().unwrap_or(0));
+        // The sign stands where the ✓ will be.
+        let (start, column) = time.as_ref().map_or((String::new(), 1), |t| (self.grey(t) + "  ", t.len() + 3));
+        let sign = self.paint(YELLOW, &SIGNS[turned % 4].to_string());
+        // A line that wraps could not be replaced.
+        let shown = cut(&clean(text), (self.screen)().0.saturating_sub(column + 2));
+        let line = format!("{}{start}{sign} {shown}\x1b[K\n\x1b[J", self.back());
+        if let Some(quiet) = self.quiet {
+            quiet(true);
+        }
+        (self.write)(&line);
+        self.lines = 1;
+        let turns = Arc::new((Mutex::new(Some(turned)), Condvar::new()));
+        if let Some(write) = self.turn {
+            let (turns, color) = (turns.clone(), self.color);
+            std::thread::spawn(move || turn(&turns, |n| {
+                let sign = SIGNS[n % 4];
+                let sign = if color { format!("\x1b[{YELLOW}m{sign}\x1b[0m") } else { sign.into() };
+                format!("\x1b[1A\x1b[{column}G{sign}\r\n")
+            }, write));
+        }
+        self.waiting = Some(Waiting { text: text.into(), time, turns });
+    }
+
+    /// Stop turning the sign. The line itself is still there.
+    fn still(&mut self) {
+        if let (Some(_), Some(quiet)) = (self.stop_turning(), self.quiet) {
+            quiet(false);
+        }
+    }
+
+    fn stop_turning(&mut self) -> Option<Waiting> {
+        let waiting = self.waiting.take()?;
+        let turned = waiting.turns.0.lock().unwrap().take();
+        waiting.turns.1.notify_all();
+        Some(Waiting { turns: Arc::new((Mutex::new(turned), Condvar::new())), ..waiting })
+    }
+
+    /// Is there a window that has to be closed first?
+    pub fn is_open(&self) -> bool {
+        self.is_open
+    }
+
+    pub fn green(&self, text: &str) -> String {
+        self.paint(GREEN, text)
+    }
+
+    pub fn yellow(&self, text: &str) -> String {
+        self.paint(YELLOW, text)
+    }
+
+    pub fn grey(&self, text: &str) -> String {
+        self.paint(GREY, text)
+    }
+
+    /// "02:41  ✓ Uploaded a.txt"
+    pub fn timed(&self, text: &str) -> String {
+        format!("{}  {text}", self.grey(&chrono::Local::now().format("%H:%M").to_string()))
+    }
+
+    /// Keep to the time shown before, unless it has become clearly wrong.
+    fn steady(&mut self, now: Instant, left: f64) -> f64 {
+        if !left.is_finite() || left <= 0.0 {
+            self.end = None;
+            return left;
+        }
+        let shown = self.end.map(|end| end.saturating_duration_since(now).as_secs_f64());
+        if let Some(shown) = shown.filter(|shown| (shown - left).abs() <= (left * 0.1).max(2.0)) {
+            return shown.max(1.0);
+        }
+        self.end = now.checked_add(Duration::from_secs_f64(left.min(1e8)));
+        left
+    }
+
+    /// The lines to show, each with its color.
+    fn render(&mut self, now: Instant, columns: usize, mood: Mood) -> Vec<(&'static str, String)> {
+        let (done, total) = self.sums();
+        let before = self.before.unwrap_or_default();
+        // Large files count in part while they are on their way.
+        let part: f64 = self.large.iter().map(|(_, f)| f.done() as f64 / f.size as f64).sum();
+        let moving: u64 = self.large.iter().map(|(_, f)| f.done()).sum();
+        let items = done.items() as f64 + part;
+        let (speed, flow) = self.speed(now, items, done.bytes + moving);
+        if moving != self.active.1 {
+            self.active = (Some(now), moving);
+        }
+
+        // Many folders take as long as files, so they are counted too: the bar goes on
+        // steadily while a tree of folders is created.
+        let folders = total.files == 0;
+        let both = !folders && total.folders >= 50;
+        let title = match (self.up.total.items(), self.down.total.items()) {
+            _ if folders => "Creating folders",
+            (_, 0) => "↑ Uploading to Google Drive",
+            (0, _) => "↓ Downloading from Google Drive",
+            _ => "↕ Syncing with Google Drive",
+        };
+        let (have, all, what) = if folders {
+            ((before.folders + done.folders) as f64, before.folders + total.folders, "folders")
+        } else if both {
+            (before.items() as f64 + items, before.items() + total.items(), "files and folders")
+        } else {
+            ((before.files + done.files) as f64 + part, before.files + total.files, "files")
+        };
+        let share = (have / all.max(1) as f64).clamp(0.0, 1.0);
+        let width = bar_width(columns);
+        let percent = format!("{}%", (share * 100.0 + 1e-9) as u32);
+        let gap = width.saturating_sub(title.chars().count() + percent.len()).max(1);
+        let mut lines = vec![
+            (PLAIN, String::new()), // apart from what was printed before
+            (BOLD, format!("{title}{}{percent}", " ".repeat(gap))),
+            (GREEN, bar(share, width)),
+            (PLAIN, String::new()),
+        ];
+
+        self.news = percent;
+
+        let mut count = format!("{} of {} {what}", grouped(have as usize), grouped(all));
+        let line = self.line_speed(now, &mood);
+        if let Some(speed) = speed {
+            if speed >= 1.0 {
+                count += &format!("   ·   {speed:.0} per second");
+            }
+            count += &line;
+            // The rest may be quick, and a large file still take long.
+            let slowest = self.large.iter().map(|(_, f)| f.size - f.done()).max().filter(|n| *n > 0);
+            let left = ((total.items() as f64 - items) / speed).max(slowest.map_or(0.0, |n| n as f64 / flow));
+            let left = self.steady(now, left);
+            lines.push((PLAIN, count));
+            if left.is_finite() && left > 0.0 {
+                let mut text = format!("About {} left", time(left.ceil() as u64));
+                self.news += &format!(" · {} left", time(left.ceil() as u64));
+                if (60.0..86400.0).contains(&left) {
+                    let end = chrono::Local::now() + chrono::Duration::seconds(left as i64);
+                    text += &format!(", done around {}", end.format("%H:%M"));
+                }
+                lines.push((PLAIN, text));
+            }
+        } else {
+            lines.push((PLAIN, count + &line));
+        }
+        lines.push((PLAIN, String::new()));
+
+        let room = (columns / 3).clamp(10, 36);
+        for (_, file) in self.large.iter().take(SHOWN) {
+            let share = file.done() as f64 / file.size as f64;
+            lines.push((PLAIN, format!("{} {} {:>3.0}%  {}", fit(&file.name, room), bar(share, 14), (share * 100.0).floor(),
+                                       of(file.done(), file.size))));
+        }
+        if self.large.len() > SHOWN {
+            lines.push((PLAIN, format!("and {} more large files", self.large.len() - SHOWN)));
+        }
+        if !self.current.is_empty() {
+            lines.push((GREY, format!("Now: {}", tail(&clean(&self.current), width.min(columns.saturating_sub(4)).saturating_sub(5)))));
+        }
+        let quiet = self.active.0.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if mood.refusing >= PATIENCE {
+            lines.push((YELLOW, format!("Google accepts nothing at the moment, waiting for {} s", mood.refusing.as_secs())));
+        } else if quiet >= QUIET {
+            lines.push((YELLOW, format!("No answer for {} s, still trying", quiet.as_secs())));
+        } else if mood.limited {
+            lines.push((GREY, "Google is limiting the speed, this is normal".into()));
+        }
+        if let Some(trouble) = mood.trouble {
+            lines.push((PLAIN, String::new()));
+            lines.push((YELLOW, format!("! {trouble}, details at the end")));
+        }
+        // A line that wraps could not be drawn over.
+        lines.into_iter().map(|(color, line)| {
+            (color, if line.is_empty() { line } else { cut(&format!("  {line}"), columns.saturating_sub(1)) })
+        }).collect()
+    }
+
+    /// "   ·   ↑ 1.2 MB/s": how much of the internet connection is in use.
+    fn line_speed(&mut self, now: Instant, mood: &Mood) -> String {
+        while self.traffic.len() > 1 && now - self.traffic[0].0 > TRAFFIC {
+            self.traffic.pop_front();
+        }
+        self.traffic.push_back((now, mood.sent, mood.received));
+        let (then, sent, received) = self.traffic[0];
+        let seconds = (now - then).as_secs_f64();
+        let mut text = String::new();
+        for (arrow, side, bytes) in [('↑', &self.up, mood.sent.saturating_sub(sent)), ('↓', &self.down, mood.received.saturating_sub(received))] {
+            if side.total.items() > 0 && seconds >= 2.0 {
+                text += &format!("   ·   {arrow} {}", rate(bytes as f64 / seconds));
+            }
+        }
+        text
+    }
+
+    /// Items and bytes per second, once there is enough to tell.
+    fn speed(&mut self, now: Instant, items: f64, bytes: u64) -> (Option<f64>, f64) {
+        // Google lets the first files through faster than the rest. Soon leave them
+        // out, or the end would seem nearer than it is.
+        let span = self.since.map_or(WINDOW, |t| (now.saturating_duration_since(t) / 2).clamp(Duration::from_secs(5), WINDOW));
+        while self.samples.len() > 1 && now - self.samples[0].0 > span {
+            self.samples.pop_front();
+        }
+        if self.samples.back().is_none_or(|s| now - s.0 >= Duration::from_secs(1)) {
+            self.samples.push_back((now, items, bytes));
+        }
+        let (then, items_then, bytes_then) = self.samples[0];
+        let seconds = (now - then).as_secs_f64();
+        if seconds < 3.0 {
+            return (None, 0.0);
+        }
+        // A failed large file takes its part back.
+        (Some((items - items_then).max(0.0) / seconds), bytes.saturating_sub(bytes_then) as f64 / seconds)
+    }
+}
+
+/// "1.2 MB/s"
+fn rate(bytes: f64) -> String {
+    if bytes < 95_000.0 { format!("{:.0} KB/s", bytes / 1e3) } else { format!("{:.1} MB/s", bytes / 1e6) }
+}
+
+fn bar_width(columns: usize) -> usize {
+    columns.saturating_sub(5).clamp(10, if columns == 72 { 64 } else { 50 })
+}
+
+/// Leave out empty lines, and then the last ones, if there is no room.
+fn shorten(lines: &mut Vec<(&'static str, String)>, rows: usize) {
+    if lines.len() > rows {
+        lines.retain(|(_, line)| !line.is_empty());
+        lines.truncate(rows.max(1));
+    }
+}
+
+/// "███░░░"
+fn bar(share: f64, width: usize) -> String {
+    let full = (share.clamp(0.0, 1.0) * width as f64) as usize;
+    "█".repeat(full) + &"░".repeat(width - full)
+}
+
+fn capital(text: &str) -> String {
+    let mut text = text.to_string();
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+
+pub fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(c);
+    }
+    text
+}
+
+fn unit(bytes: u64) -> (f64, &'static str) {
+    match bytes {
+        0..1_000_000 => (1e3, "KB"),
+        1_000_000..1_000_000_000 => (1e6, "MB"),
+        _ => (1e9, "GB"),
+    }
+}
+
+fn number(value: f64) -> String {
+    if value < 10.0 && value > 0.0 { format!("{value:.1}") } else { format!("{value:.0}") }
+}
+
+/// "48 MB"
+fn size(bytes: u64) -> String {
+    let (per, name) = unit(bytes);
+    format!("{} {name}", number((bytes as f64 / per).max(0.1)))
+}
+
+/// "66 of 120 MB"
+fn of(done: u64, total: u64) -> String {
+    let (per, name) = unit(total);
+    format!("{} of {} {name}", number(done as f64 / per), number(total as f64 / per))
+}
+
+fn time(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{} s", seconds.max(1)),
+        60..3600 => format!("{} min", (seconds + 30) / 60),
+        _ => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// File names may hold anything, even codes that control the terminal.
+pub fn clean(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// Columns that a character may take. Too many does no harm.
+fn wide(c: char) -> usize {
+    if c.is_ascii() || matches!(c, '█' | '░' | '·' | '…' | '↑' | '↓' | '↕') { 1 } else { 2 }
+}
+
+pub fn cut(text: &str, columns: usize) -> String {
+    let mut used = 0;
+    text.chars().take_while(|c| { used += wide(*c); used <= columns }).collect()
+}
+
+/// The end of a path, which says more than its beginning.
+fn tail(path: &str, columns: usize) -> String {
+    if path.chars().map(wide).sum::<usize>() <= columns {
+        return path.to_string();
+    }
+    let mut used = 1;
+    let kept = path.char_indices().rev().take_while(|(_, c)| { used += wide(*c); used <= columns }).last();
+    kept.map_or(String::new(), |(at, _)| format!("…{}", &path[at..]))
+}
+
+/// Exactly this many columns wide.
+fn fit(name: &str, columns: usize) -> String {
+    let length = |s: &str| s.chars().map(wide).sum::<usize>();
+    let mut text = if length(name) > columns { cut(name, columns - 1) + "…" } else { name.to_string() };
+    text.extend(std::iter::repeat_n(' ', columns - length(&text)));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress() -> Progress {
+        Progress::new(Box::new(|_| ()), Box::new(|| (100, 30)))
+    }
+    fn files(files: usize) -> Tally {
+        Tally { files, ..Tally::default() }
+    }
+    fn text(lines: Vec<(&'static str, String)>) -> String {
+        lines.into_iter().map(|(_, line)| line + "\n").collect()
+    }
+    fn after(seconds: u64) -> Instant {
+        Instant::now() + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn the_direction_is_shown_unless_it_is_both() {
+        let shown = |direction, deletions| About { direction, deletions, ..About::default() }.lines().split_off(3)
+            .into_iter().map(|(label, text)| format!("{label}: {text}")).collect::<Vec<_>>().join("; ");
+        assert_eq!(shown(Direction::Both, true), "Deletions: synced both ways");
+        assert_eq!(shown(Direction::Both, false), "Deletions: not synced");
+        assert_eq!(shown(Direction::Upload, true), "Direction: upload only, local files are never changed; Deletions: synced to Drive");
+        assert_eq!(shown(Direction::Download, true), "Direction: download only, Drive is never changed; Deletions: synced from Drive");
+        assert_eq!(shown(Direction::Download, false), "Direction: download only, Drive is never changed; Deletions: not synced");
+    }
+
+    #[test]
+    fn numbers_are_readable() {
+        assert_eq!([0, 999, 1000, 43240, 1234567].map(grouped), ["0", "999", "1,000", "43,240", "1,234,567"]);
+        assert_eq!([0.0, 9_400.0, 120_000.0, 25e6].map(rate), ["0 KB/s", "9 KB/s", "0.1 MB/s", "25.0 MB/s"]);
+        assert_eq!(of(66_000_000, 120_000_000), "66 of 120 MB");
+        assert_eq!([0, 59, 90, 4800].map(time), ["1 s", "59 s", "2 min", "1 h 20 min"]);
+        assert_eq!(bar(0.5, 4), "██░░");
+        assert_eq!(fit("long-name.txt", 6), "long-…");
+        assert_eq!(tail("node_modules/a/b.js", 7), "…a/b.js");
+        assert_eq!(tail("b.js", 7), "b.js");
+        assert_eq!(clean("a\x1b[2Jb"), "a?[2Jb");
+    }
+
+    #[test]
+    fn a_restart_goes_on_where_it_was() {
+        let mut p = progress();
+        p.expect(files(3000), Tally::default(), files(1000));
+        for _ in 0..1000 {
+            p.done(true, false, "x", 10);
+        }
+        let shown = text(p.render(after(0), 100, Mood::default()));
+        assert!(shown.starts_with("\n  ↑ Uploading") && shown.contains("50%") && shown.contains("2,000 of 4,000 files"), "{shown}");
+        // The next look finds the same, with 1,000 of them now in sync.
+        p.expect(files(2000), Tally::default(), files(2000));
+        assert_eq!(text(p.render(after(0), 100, Mood::default())), shown);
+        // A few files in a large folder are counted by themselves.
+        let mut p = progress();
+        p.expect(files(20), Tally::default(), files(40_000));
+        assert!(text(p.render(after(0), 100, Mood::default())).contains("0 of 20 files"));
+    }
+
+    #[test]
+    fn shows_speed_time_left_and_large_files() {
+        let mut p = progress();
+        p.expect(files(1000), Tally::default(), Tally::default());
+        p.render(after(0), 100, Mood::default());
+        for _ in 0..100 {
+            p.done(true, false, "x", 1000);
+        }
+        carry(p.start("big", "films/big.mp4", 80_000_000));
+        moved(40_000_000);
+        carry(None);
+        assert!(p.start("small", "docs/small.txt", 10).is_none());
+        let shown = text(p.render(after(10), 100, Mood { limited: true, ..Mood::default() }));
+        for part in ["↑ Uploading to Google Drive", "10%", "100 of 1,000 files   ·   10 per second", "About 2 min left, done around ",
+                     "big.mp4 ", "50%  40 of 80 MB", "Now: docs/small.txt", "Google is limiting the speed, this is normal"] {
+            assert!(shown.contains(part), "{part} is not in {shown}");
+        }
+        let shown = text(p.render(after(11), 100, Mood { limited: true, refusing: Duration::from_millis(7100), ..Mood::default() }));
+        assert!(shown.contains("Google accepts nothing at the moment, waiting for 7 s"), "{shown}");
+        let shown = text(p.render(after(41), 100, Mood::default()));
+        assert!(shown.contains("No answer for ") && shown.contains("still trying"), "{shown}");
+        for columns in 0..100 {
+            assert!(p.render(after(42), columns, Mood::default()).iter().all(|(_, l)| l.chars().count() < columns.max(1)));
+        }
+    }
+
+    #[test]
+    fn shows_the_speed_of_the_connection() {
+        let mut p = progress();
+        p.expect(files(1000), files(1), Tally::default());
+        p.render(after(0), 100, Mood::default());
+        p.render(after(4), 100, Mood { sent: 8_000_000, received: 40_000, ..Mood::default() });
+        let shown = text(p.render(after(5), 100, Mood { sent: 10_000_000, received: 50_000, ..Mood::default() }));
+        assert!(shown.contains("·   ↑ 2.0 MB/s   ·   ↓ 10 KB/s"), "{shown}");
+    }
+
+    #[test]
+    fn a_long_transfer_opens_a_window_and_keeps_messages() {
+        let (log, screen) = (std::rc::Rc::new(RefCell::new(String::new())), std::rc::Rc::new(std::cell::Cell::new((100, 30))));
+        let (a, b, c) = (log.clone(), log.clone(), screen.clone());
+        let mut p = Progress::new(Box::new(move |t| *a.borrow_mut() += t), Box::new(move || c.get()));
+        p.window = Some(Box::new(move |open| *b.borrow_mut() += if open { "<open>" } else { "<close>" }));
+        p.expect(files(50), Tally::default(), Tally::default());
+        p.draw(Mood::default);
+        assert!(!log.borrow().contains("<open>") && !p.hold("shown at once"));
+        p.expect(files(500), Tally::default(), Tally::default());
+        p.start("k", &"long/".repeat(40), 1);
+        for size in [(100, 30), (72, 24), (40, 10), (20, 3), (1, 1)] {
+            screen.set(size);
+            (p.drawn, *log.borrow_mut()) = (None, String::new());
+            p.draw(Mood::default);
+            let shown = log.borrow().replace("<open>", "");
+            let shown = &shown[shown.find("\x1b[H").unwrap() + 3..];
+            let rows: Vec<String> = shown.split("\r\n").map(|l| l.replace("\x1b[K", "")).collect();
+            assert_eq!(rows.len(), size.1);
+            assert!(rows.iter().all(|r| r.chars().count() < size.0.max(2)), "{size:?} {rows:?}");
+            if size.0 >= 72 {
+                let end = |part: &str| rows.iter().find(|r| r.contains(part)).unwrap().chars().count();
+                assert_eq!(end("Now: …"), end("░"), "ends where the bar does");
+                assert!(rows.iter().any(|r| r.contains("0 of 500 files")) && rows.iter().any(|r| r.ends_with("Press Ctrl+C to stop")));
+                assert!(rows[0].is_empty() && rows[size.1 - 1].is_empty(), "in the middle");
+            }
+        }
+        assert!(p.hold("for later"));
+        assert_eq!(p.hide(), ["for later"]);
+        assert!(log.borrow().ends_with("<close>"));
+        assert!(p.hide().is_empty() && !log.borrow().ends_with("<close><close>"));
+    }
+
+    #[test]
+    fn the_title_tells_the_news() {
+        let log = std::rc::Rc::new(RefCell::new(String::new()));
+        let a = log.clone();
+        let mut p = Progress::new(Box::new(move |t| *a.borrow_mut() += t), Box::new(|| (100, 30)));
+        p.window = Some(Box::new(|_| ()));
+        p.expect(files(500), Tally::default(), Tally::default());
+        for _ in 0..2 {
+            p.drawn = None;
+            p.draw(|| Mood { trouble: Some("2 files could not be uploaded".into()), ..Mood::default() });
+        }
+        assert_eq!(log.borrow().matches("\x1b]0;0%\x07").count(), 1, "only when it changes");
+        assert!(log.borrow().contains("! 2 files could not be uploaded, details at the end"));
+        let start = Instant::now();
+        p.render(start, 72, Mood::default());
+        (0..100).for_each(|_| p.done(true, false, "x", 10));
+        p.render(start + Duration::from_secs(10), 72, Mood::default());
+        assert!(["20% · 40 s left", "20% · 41 s left"].contains(&p.news.as_str()), "{}", p.news);
+    }
+
+    #[test]
+    fn the_window_says_whose_files_and_where() {
+        let mut p = progress();
+        p.expect(files(500), Tally::default(), Tally::default());
+        let path = Arc::new(OnceLock::new());
+        p.about = Some(About { account: "me@example.com".into(), local: "~/a\x1b[2J".into(), remote: "Photos".into(), path: path.clone(), direction: Direction::Both, deletions: true });
+        let mut shown = |columns, rows| p.full(Instant::now(), columns, rows, Mood::default());
+        let text = shown(100, 30);
+        for part in ["  Signed in as  me@example.com\x1b[K", "  Local folder  ~/a?[2J\x1b[K", "  Drive folder  Photos\x1b[K", "  Deletions     synced both ways\x1b[K"] {
+            assert!(text.contains(part), "{part} is not in {text:?}");
+        }
+        assert!(text.find("Drive folder  Photos") < text.find("Uploading"));
+        path.set(format!("My Drive/{}Photos", "long/".repeat(30))).unwrap();
+        let text = shown(100, 30);
+        let line = text.split("\r\n").map(|l| l.replace("\x1b[K", "")).find(|l| l.contains("Drive folder  …")).unwrap();
+        assert!(line.ends_with("/Photos"));
+        assert_eq!(line.trim_start().chars().count(), 64, "ends where the bar does");
+        assert!(!shown(100, 10).contains("Signed in") && shown(100, 10).contains("0 of 500 files"), "the first to go");
+        for columns in 1..100 {
+            assert!(shown(columns, 30).split("\r\n").all(|l| l.replace("\x1b[H", "").replace("\x1b[K", "").split('\x07').next_back().unwrap().chars().count() < columns.max(2)));
+        }
+    }
+
+    #[test]
+    fn a_sign_turns_until_the_line_is_gone() {
+        static DRAWN: Mutex<String> = Mutex::new(String::new());
+        let log = std::rc::Rc::new(RefCell::new(String::new()));
+        let a = log.clone();
+        let mut p = Progress::new(Box::new(move |t| *a.borrow_mut() += t), Box::new(|| (30, 30)));
+        p.turn = Some(|t| *DRAWN.lock().unwrap() += t);
+        p.meanwhile("Moving a very long name to the Drive trash", true);
+        let line = log.borrow().clone();
+        assert_eq!((&line[5..9], line.split("\x1b").next().unwrap().chars().count()), ("  | ", 29), "{line:?}");
+        std::thread::sleep(TURN * 5);
+        p.meanwhile("Moving a very long name to the Drive trash", true);
+        assert_eq!(*log.borrow(), line, "the same line is not drawn again");
+        let _ = p.hide();
+        let drawn = DRAWN.lock().unwrap().clone();
+        assert!(drawn.starts_with("\x1b[1A\x1b[8G/\r\n\x1b[1A\x1b[8G-\r\n"), "{drawn:?}");
+        std::thread::sleep(TURN * 3);
+        assert_eq!(*DRAWN.lock().unwrap(), drawn, "nothing is drawn afterwards");
+    }
+
+    #[test]
+    fn the_time_left_is_steady() {
+        // A quick start, then 12 files per second, now a little more, now less.
+        let (mut p, start) = (progress(), Instant::now());
+        p.expect(files(12_000), Tally::default(), Tally::default());
+        let (mut ends, mut sent) = (Vec::new(), 0.0);
+        for second in 0..600_u64 {
+            sent += if second < 15 { 40.0 } else { 12.0 + 4.0 * (second as f64 / 7.0).sin() };
+            while (p.up.done.files as f64) < sent {
+                p.done(true, false, "x", 10);
+            }
+            let now = start + Duration::from_secs(second);
+            p.render(now, 100, Mood::default());
+            if let Some(end) = p.end.filter(|_| second >= 40) {
+                ends.push((end - start).as_secs_f64());
+            }
+        }
+        let right = 15.0 + (12_000.0 - 600.0) / 12.0;
+        assert!(ends.iter().all(|end| (end - right).abs() < right * 0.2), "{right} {ends:?}");
+        ends.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        assert!(ends.len() <= 8, "changed {} times: {ends:?}", ends.len());
+    }
+
+    #[test]
+    fn many_folders_are_counted_with_the_files() {
+        let mut p = progress();
+        p.expect(Tally { files: 500, folders: 100, bytes: 0 }, Tally::default(), Tally::default());
+        for i in 0..150 {
+            p.done(true, i % 5 == 0, "d", 0);
+        }
+        let shown = text(p.render(after(0), 100, Mood::default()));
+        assert!(shown.contains("↑ Uploading to Google Drive") && shown.contains("25%") && shown.contains("150 of 600 files and folders"), "{shown}");
+        assert!(!shown.contains("Step"), "{shown}");
+        for i in 0..450 {
+            p.done(true, i % 45 < 7, "d", 0);
+        }
+        assert!(text(p.render(after(0), 100, Mood::default())).contains("600 of 600 files and folders"));
+        // A few folders are not worth a word, and without files there is nothing else.
+        for (files, folders, right) in [(500, 49, "0 of 500 files"), (0, 60, "0 of 60 folders")] {
+            let mut p = progress();
+            p.expect(Tally { files, folders, bytes: 0 }, Tally::default(), Tally::default());
+            let shown = text(p.render(after(0), 100, Mood::default()));
+            assert!(shown.lines().any(|l| l.trim() == right), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_end_is_clear() {
+        let mut p = progress();
+        for _ in 0..7 {
+            p.done(true, false, "a", 10);
+        }
+        assert_eq!(p.finish(true, 0).unwrap(), "✓ All done. 7 files uploaded in 1 s (0.1 KB)");
+        assert_eq!(p.finish(true, 0), None);
+        for _ in 0..7 {
+            p.done(true, false, "a", 10);
+        }
+        p.done(false, false, "b", 10);
+        assert_eq!(p.finish(false, 2).unwrap(), "✓ 7 files uploaded, 1 file downloaded in 1 s (0.1 KB)\n  2 items still need attention (listed before)");
+        for _ in 0..7 {
+            p.done(true, false, "a", 7_000_000);
+        }
+        assert_eq!(p.finish(false, 0).unwrap(), "✓ 7 files uploaded in 1 s (49 MB)");
+        let list = [("a\x1b[2J.txt".to_string(), "denied".to_string()), ("b".to_string(), "changed".to_string())];
+        assert_eq!(p.problems("2 files could not be uploaded", &list), "! 2 files could not be uploaded:\n    a?[2J.txt: denied\n    b: changed");
+        p.done(true, false, "docs/a.txt", 10);
+        p.done(true, true, "new", 0);
+        assert_eq!(p.finish(true, 0).unwrap(), "✓ Uploaded docs/a.txt, new/");
+    }
+}

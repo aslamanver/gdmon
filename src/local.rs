@@ -46,6 +46,14 @@ fn md5_steady(path: &Path, before: Stamp) -> Result<String> {
     Ok(value)
 }
 
+/// Drive has nothing like them, and a copy of what they point to would come back
+/// as a normal file.
+pub const SYMLINK: &str = "symlinks are not synced";
+
+fn special(meta: &Metadata) -> Error {
+    Error::item(if meta.file_type().is_symlink() { SYMLINK } else { "special files are not synced" })
+}
+
 #[derive(Default)]
 pub struct Scan {
     pub entries: Entries,
@@ -107,10 +115,16 @@ impl Local {
             return Ok(Some(Entry { ino: meta.ino(), ..Entry::dir(rel) }));
         }
         if !meta.is_file() {
-            return Err(Error::item("symlinks and special files are not synced"));
+            return Err(special(&meta));
         }
         let md5 = self.md5(&path, &meta)?;
         Ok(Some(Entry { ino: meta.ino(), size: meta.size(), ..Entry::file(rel, md5) }))
+    }
+
+    /// Was this file changed so recently that it may still be being written?
+    pub fn is_fresh(&self, rel: &str) -> bool {
+        let changed = self.root.join(rel).metadata().and_then(|m| m.modified());
+        changed.is_ok_and(|t| t.elapsed().is_ok_and(|age| age < self.settle))
     }
 
     pub fn scan(&mut self, patterns: &[String]) -> Result<Scan> {
@@ -229,7 +243,7 @@ impl Local {
                 scan.entries.insert(key.clone(), Entry { ino: meta.ino(), ..Entry::dir(rel.as_str()) });
                 self.visit(&rel, &key, patterns, known, scan, unread)?;
             } else if !meta.is_file() {
-                self.unusable(&key, &rel, Error::item("symlinks and special files are not synced"), scan)?;
+                self.unusable(&key, &rel, special(&meta), scan)?;
             } else {
                 let stamp = stamp(&meta);
                 let md5 = match known.get(&stamp) {

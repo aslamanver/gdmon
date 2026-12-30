@@ -4,7 +4,7 @@
 //! They can be merged, delayed or dropped, so they are never trusted further.
 
 use crate::error::{check_stop, Result};
-use crate::paths::{ignored, key_of};
+use crate::paths::{ignored, key_of, IGNORE_FILE};
 use notify::{Event, EventHandler, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,11 @@ pub trait LocalChanges {
     /// Wait until the given time, or until local files changed and have been
     /// quiet for a moment. Returns true if a scan is needed.
     fn wait(&mut self, until: Instant, patterns: &[String]) -> Result<bool>;
+
+    /// Whether `wait` really knows, and returns early when something changes.
+    fn knows(&self) -> bool {
+        true
+    }
 }
 
 /// Used when watching is not possible: assume a change every time.
@@ -34,6 +39,10 @@ impl LocalChanges for Poll {
         }
         check_stop().map(|_| true)
     }
+
+    fn knows(&self) -> bool {
+        false
+    }
 }
 
 /// Sleep in short pieces, so that Ctrl+C is noticed.
@@ -44,6 +53,7 @@ fn slice(until: Instant) -> Duration {
 struct Handler {
     queue: SyncSender<Vec<PathBuf>>,
     lost: Arc<AtomicBool>,
+    noticed: Arc<AtomicBool>,
 }
 
 impl EventHandler for Handler {
@@ -52,6 +62,7 @@ impl EventHandler for Handler {
             // Our own scans read files; that is not a change.
             Ok(event) if event.kind.is_access() && !event.need_rescan() => {}
             Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+                self.noticed.store(true, Ordering::Relaxed);
                 if self.queue.try_send(event.paths).is_err() {
                     self.lost.store(true, Ordering::SeqCst);
                 }
@@ -67,6 +78,8 @@ pub struct Watcher {
     quiet: Duration,
     queue: Receiver<Vec<PathBuf>>,
     lost: Arc<AtomicBool>,
+    /// Set at every event, for those who cannot wait here.
+    pub noticed: Arc<AtomicBool>,
     _watcher: Option<RecommendedWatcher>,
 }
 
@@ -83,8 +96,9 @@ impl Watcher {
     fn parts(root: &Path, quiet: Duration) -> (Self, Handler) {
         let (sender, queue) = sync_channel(QUEUE);
         let lost = Arc::new(AtomicBool::new(false));
-        let handler = Handler { queue: sender, lost: lost.clone() };
-        (Watcher { root: root.into(), quiet, queue, lost, _watcher: None }, handler)
+        let noticed = Arc::new(AtomicBool::new(false));
+        let handler = Handler { queue: sender, lost: lost.clone(), noticed: noticed.clone() };
+        (Watcher { root: root.into(), quiet, queue, lost, noticed, _watcher: None }, handler)
     }
 
     fn matters(&self, path: &Path, patterns: &[String]) -> bool {
@@ -92,6 +106,9 @@ impl Watcher {
             return true; // cannot tell, so look
         };
         // Something inside an ignored folder is ignored too.
+        if rel == IGNORE_FILE {
+            return true; // it is not synced, but says what is
+        }
         let rel = key_of(rel);
         let ends = rel.match_indices('/').map(|(i, _)| i).chain([rel.len()]);
         !ends.into_iter().any(|end| ignored(&rel[..end], patterns))
