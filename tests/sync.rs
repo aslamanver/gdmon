@@ -386,12 +386,12 @@ fn resolve(path: &str, choice: Choice) -> Setup {
 }
 
 struct Test {
-    tmp: tempfile::TempDir,
     root: PathBuf,
     drive: Rc<Fake>,
     sync: Sync,
     output: Rc<RefCell<Vec<String>>>,
     asked: Rc<RefCell<Vec<(usize, usize)>>>,
+    tmp: tempfile::TempDir, // the last to go: Windows removes no file that is still open
 }
 
 impl Test {
