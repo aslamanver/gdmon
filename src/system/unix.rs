@@ -6,6 +6,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -14,6 +15,26 @@ use std::time::Duration;
 
 pub fn stamp(_: &Path, m: &Metadata) -> Result<Stamp> {
     Ok((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+/// A number that stays with a folder when it is moved. Linux gives the inode number of a
+/// deleted folder to the next new one, so there its time of creation is part of it.
+#[cfg(target_os = "linux")]
+pub fn folder_id(path: &Path, ino: u64) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return ino };
+    let mut about: libc::statx = unsafe { std::mem::zeroed() };
+    let done = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), libc::AT_SYMLINK_NOFOLLOW, libc::STATX_BTIME, &mut about) };
+    if done != 0 || about.stx_mask & libc::STATX_BTIME == 0 {
+        return ino; // this disk does not know
+    }
+    let born = (about.stx_btime.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(about.stx_btime.tv_nsec.into());
+    (ino ^ born.wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1) // 0 means unknown
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn folder_id(_: &Path, ino: u64) -> u64 {
+    ino
 }
 
 /// The place of this item in the folder. The parts of `rel` are separated by "/".
@@ -104,15 +125,21 @@ pub fn allow_open_files(wanted: u32) {
 
 /// Become this other program. Returns only if that fails.
 pub fn replace_with(mut command: Command) -> Error {
-    std::os::unix::process::CommandExt::exec(&mut command)
+    command.exec()
 }
 
 fn opener() -> Command {
     Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
 }
 
+/// Do not wait for it: on some Linux desktops this runs until the browser is closed. It
+/// gets its own group, so that Ctrl+C here does not close the browser.
 pub fn open_browser(url: &str) {
-    let _ = opener().arg(url).status();
+    let mut command = opener();
+    command.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    if let Ok(mut browser) = command.spawn() {
+        std::thread::spawn(move || browser.wait());
+    }
 }
 
 /// Open a file in the usual text editor, which has a window of its own.

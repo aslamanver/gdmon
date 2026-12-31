@@ -33,6 +33,11 @@ pub fn stamp(path: &Path, _: &Metadata) -> Result<Stamp> {
         times.LastWriteTime, 0, times.ChangeTime, 0))
 }
 
+/// A number that stays with a folder when it is moved.
+pub fn folder_id(_: &Path, ino: u64) -> u64 {
+    ino
+}
+
 /// The place of this item in the folder. The parts of `rel` are separated by "/", which
 /// a canonical path does not understand.
 pub fn place(root: &Path, rel: &str) -> PathBuf {

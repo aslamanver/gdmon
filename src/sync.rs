@@ -549,6 +549,8 @@ pub struct Sync {
     /// Renamed or moved on one side, and left like that because of the direction. In this
     /// pass both sides have them under their old key.
     moved: Reasons,
+    /// The keys that those renamed or moved locally really have on this computer.
+    taken: HashSet<String>,
     busy: BTreeSet<String>,
     failures: HashMap<String, Failure>,
     /// When each local deletion was first seen.
@@ -624,7 +626,7 @@ impl Sync {
         remote.parallel = options.parallel;
         let resolve = options.resolve.drain(..).map(|(p, c)| (key_of(p.trim_matches('/')), c)).collect();
         Sync {
-            local, remote, state, options, settings: None, resolve, used: BTreeSet::new(), decided: BTreeMap::new(), l: Entries::new(), r: Entries::new(), held: Reasons::new(), moved: Reasons::new(),
+            local, remote, state, options, settings: None, resolve, used: BTreeSet::new(), decided: BTreeMap::new(), l: Entries::new(), r: Entries::new(), held: Reasons::new(), moved: Reasons::new(), taken: HashSet::new(),
             busy: BTreeSet::new(), failures: HashMap::new(), missing: BTreeMap::new(), recent: VecDeque::new(),
             declined: None, last_notes: None, last_skipped: BTreeSet::new(),
             last_scan: None,
@@ -901,6 +903,9 @@ impl Sync {
     }
 
     fn local_rel(&self, key: &str, name: &str) -> Result<String> {
+        if self.taken.contains(key) {
+            return Err(Error::item("something that was renamed or moved locally has the same name; rename one of them"));
+        }
         match self.l.get(parent_of(key)) {
             _ if parent_of(key).is_empty() => Ok(name.into()),
             Some(parent) if parent.kind == Kind::Dir => Ok(join(&parent.rel, name)),
@@ -1658,6 +1663,9 @@ impl Sync {
                                 continue;
                             }
                             shift(side, from, &key, None);
+                            if local_moved {
+                                self.taken.insert(from.clone());
+                            }
                             moved = true;
                         }
                         self.moved.insert(key, reason.into());
@@ -2064,6 +2072,7 @@ impl Sync {
         self.patterns = patterns;
         self.show_skipped(scan.skipped.into_iter().chain(view.skipped).collect());
         self.moved.clear();
+        self.taken.clear();
         let direction = self.options.direction;
         let was = Some(self.state.direction).filter(|was| *was != direction && *was != Direction::Both);
 

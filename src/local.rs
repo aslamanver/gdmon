@@ -112,7 +112,7 @@ impl Local {
         }
         let stamp = stamp(&path, &meta)?;
         if meta.is_dir() {
-            return Ok(Some(Entry { ino: stamp.1, ..Entry::dir(rel) }));
+            return Ok(Some(Entry { ino: system::folder_id(&path, stamp.1), ..Entry::dir(rel) }));
         }
         let md5 = self.md5(&path, stamp)?;
         Ok(Some(Entry { ino: stamp.1, size: stamp.2, ..Entry::file(rel, md5) }))
@@ -246,7 +246,7 @@ impl Local {
                 }
             };
             if meta.is_dir() {
-                scan.entries.insert(key.clone(), Entry { ino: stamp.1, ..Entry::dir(rel.as_str()) });
+                scan.entries.insert(key.clone(), Entry { ino: system::folder_id(&path, stamp.1), ..Entry::dir(rel.as_str()) });
                 self.visit(&rel, &key, patterns, known, scan, unread)?;
             } else if !meta.is_file() {
                 self.unusable(&key, &rel, special(&meta), scan)?;

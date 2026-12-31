@@ -764,6 +764,22 @@ fn yes_lasts_until_the_transfers_before_the_deletions_are_done() {
     t.assert_synced();
 }
 
+/// Linux gives the number of the deleted folder to the new one.
+#[test]
+fn a_new_folder_is_not_taken_for_a_deleted_one() {
+    let mut t = deep_folder(PLAIN);
+    let before = t.drive.tree();
+    fs::remove_dir_all(t.path("d")).unwrap();
+    t.write("new/x", "x");
+    t.cycles(3);
+    let mut now = t.drive.tree();
+    assert_eq!((now.remove("new"), now.remove("new/x")), (Some(None), Some(Some("x".into()))));
+    assert_eq!(now, before);
+    // One that was really renamed is still recognised.
+    t.mv("new", "renamed");
+    contains!(t.cycles(2), "move on Drive        new -> renamed");
+}
+
 #[test]
 fn yes_without_delete_deletes_nothing() {
     let mut t = deep_folder(PLAIN);
@@ -2234,6 +2250,12 @@ fn random_directions(shard: u64) {
         }
         // In the end, everything can be settled.
         for (step, choice) in [Choice::Local, Choice::Both, Choice::Local, Choice::Both, Choice::Local].into_iter().enumerate() {
+            // On Linux there can be "a" and "A", of which the user has to rename one.
+            let mut seen = BTreeSet::new();
+            let twins: Vec<String> = t.files().into_keys().filter(|name| !seen.insert(name.to_lowercase())).collect();
+            for name in twins.iter().filter(|name| !twins.iter().any(|t| name.starts_with(&format!("{t}/")))) {
+                std::fs::rename(t.root.join(name), t.root.join(format!("{name} {step}"))).unwrap();
+            }
             let mut names: BTreeSet<String> = t.files().into_keys().chain(t.drive.tree().into_keys()).collect();
             names.extend(t.sync.last_notes.iter().flat_map(|n| n.keys().cloned()));
             let resolve = names.into_iter().map(|name| (name, choice)).collect();
@@ -2242,6 +2264,26 @@ fn random_directions(shard: u64) {
             assert!(step < 4, "cannot be settled: seed {seed}\n{:?}\nlocal {:?}\ndrive {:?}\n{}", t.sync.last_notes, t.files(), t.drive.tree(), t.output.borrow().join("\n"));
         }
         t.assert_synced();
+    }
+}
+
+/// What was renamed locally, and is left like that, keeps its new name for itself.
+#[test]
+fn a_name_that_was_taken_by_renaming_is_not_used_again() {
+    for (name, new) in [("a", "a"), ("A", "a")] {
+        let mut t = Test::new(DOWNLOAD);
+        t.drive.put("old", Some("old"), "ROOT");
+        t.cycles(2);
+        t.mv("old", name);
+        t.drive.put(new, Some("new"), "ROOT");
+        t.drive.put("other", Some("other"), "ROOT");
+        contains!(t.cycles(3), "same name; rename one of them");
+        assert_eq!(t.files().into_keys().collect::<Vec<_>>(), [name, "other"]);
+        assert_eq!(fs::read_to_string(t.path(name)).unwrap(), "old");
+        // Once there is room, it arrives.
+        t.mv(name, "b");
+        t.restart(DOWNLOAD).cycles(2);
+        assert_eq!(t.files(), tree(&[(new, Some("new")), ("b", Some("old")), ("other", Some("other"))]));
     }
 }
 
