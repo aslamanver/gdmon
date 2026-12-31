@@ -4,12 +4,14 @@ use crate::config::Direction;
 use crate::error::{check_stop, Error, Result};
 use crate::local::{copy_name, Local, SYMLINK};
 use crate::order::arrange;
+use crate::pace::Downloads;
 use crate::paths::*;
 use crate::drive::{Changes, Drive};
-use crate::progress::{clean, carry, grouped, Mood, Moving, LARGE, Progress, Tally, REDRAW};
+use crate::progress::{clean, carry, grouped, time, Mood, Moving, GREEN, LARGE, Progress, Tally, REDRAW, YELLOW};
 use crate::reload::{Reload, Settings};
 use crate::remote::{Checked, Deletion, Done, Gone, Job, Remote, Side};
 use crate::state::State;
+use crate::system::place;
 use crate::watch::LocalChanges;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
@@ -25,8 +27,19 @@ const LONGEST_OUTAGE_WAIT: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Scan local files this often even if no change was reported.
 const SAFETY_SCAN: Duration = Duration::from_secs(600);
-/// Large files to upload at once: enough to fill the line, and each takes memory.
+/// Large files to upload at once, and to download: enough to fill the line, and each takes memory.
 const LARGE_AT_ONCE: usize = 8;
+/// Of files larger than this only as many go at once as the connection can take in a
+/// short time. For smaller ones the wait for Drive's reply takes longer than sending them.
+const MEDIUM: u64 = 100_000;
+/// But always this many.
+const MEDIUM_AT_ONCE: usize = 8;
+/// Of a large file only a piece is under way at any time.
+const PIECE: u64 = 4 << 20;
+
+/// Files that wait for others of their kind.
+#[derive(Clone, Copy)]
+enum Later { LargeUpload, Upload, LargeDownload, Download }
 /// Items to delete at the same time. The speed control in front of Drive decides
 /// how many of them really go ahead.
 const DELETE_AT_ONCE: usize = 32;
@@ -550,6 +563,8 @@ pub struct Sync {
     /// upload does not hold up everything else.
     pub slice: Duration,
     deadline: Option<Instant>,
+    /// How many downloads at once the connection can take.
+    downloads: Downloads,
     /// How long to wait then for the transfers under way. If one takes longer,
     /// go on with the others instead.
     pub drain: Duration,
@@ -589,6 +604,14 @@ pub struct Sync {
     /// Say that we go on watching, once all is done.
     pub watching: bool,
     watching_said: bool,
+    /// There is an empty line above the messages since then.
+    spaced: bool,
+    /// What the last line tells while watching.
+    standing: Standing,
+    /// When something was last transferred or deleted.
+    changed: Option<chrono::DateTime<chrono::Local>>,
+    /// Since when Drive cannot be reached.
+    offline: Option<Instant>,
     /// What is ignored, to be shown at the end.
     ignoring: Option<String>,
     pub waiting: usize,
@@ -605,8 +628,8 @@ impl Sync {
             busy: BTreeSet::new(), failures: HashMap::new(), missing: BTreeMap::new(), recent: VecDeque::new(),
             declined: None, last_notes: None, last_skipped: BTreeSet::new(),
             last_scan: None,
-            slice: Duration::from_secs(30), deadline: None, drain: Duration::from_secs(5), noticed: Arc::default(), follow: Duration::from_secs(3), more: false,
-            progress: None, yes: false, announced: BTreeSet::new(), patterns: Vec::new(), rules_mark: None, has_rules: false, counting: None, rules_lost: None, problems: 0, summary: Default::default(), deleting: None, unsettled: 0, pending: News::default(), name_symlinks: false, watching: false, watching_said: false, ignoring: None, waiting: 0,
+            slice: Duration::from_secs(30), deadline: None, downloads: Downloads::default(), drain: Duration::from_secs(5), noticed: Arc::default(), follow: Duration::from_secs(3), more: false,
+            progress: None, yes: false, announced: BTreeSet::new(), patterns: Vec::new(), rules_mark: None, has_rules: false, counting: None, rules_lost: None, problems: 0, summary: Default::default(), deleting: None, unsettled: 0, pending: News::default(), name_symlinks: false, watching: false, watching_said: false, spaced: false, standing: Standing::default(), changed: None, offline: None, ignoring: None, waiting: 0,
         }
     }
 
@@ -633,10 +656,12 @@ impl Sync {
     }
 
     /// While watching, say when things happen.
-    fn out_timed(&mut self, text: &str) {
+    pub fn out_timed(&mut self, text: &str) {
         match &self.progress {
             Some(progress) if self.watching_said => {
-                let text = progress.timed(text);
+                // An empty line between how it was at the start and what happens then.
+                let space = if std::mem::replace(&mut self.spaced, true) { "" } else { "\n" };
+                let text = format!("{space}{}", progress.timed(text));
                 self.out(&text);
             }
             _ => self.out(text),
@@ -672,37 +697,82 @@ impl Sync {
         }
     }
 
+    /// Clear the display, unless it only says that all is well, which would flicker.
+    fn calm(&mut self) {
+        if !self.progress.as_ref().is_some_and(Progress::is_resting) {
+            self.hide_progress();
+        }
+    }
+
+    /// While watching, and when there is nothing to do: say how things are.
+    fn rest(&mut self, reading: bool) {
+        // What is about to be deleted is more important.
+        if self.watching_said && !self.more && self.deleting.is_none() {
+            let headline = if reading && self.waiting == 0 { READING } else { "Monitoring" };
+            let Standing { files, folders, conflicts, troubles } = self.standing;
+            let mut parts = vec![headline.to_string()];
+            parts.extend((conflicts > 0).then(|| format!("{}, use --resolve", count(conflicts, "conflict"))));
+            parts.extend((troubles > 0).then(|| format!("{} {} attention", count(troubles, "item"), if troubles == 1 { "needs" } else { "need" })));
+            parts.push(format!("{}, {} in sync", count(files, "file"), count(folders, "folder")));
+            parts.extend(self.changed.map(|time| {
+                let today = time.date_naive() == chrono::Local::now().date_naive();
+                format!("last change {}", time.format(if today { "%H:%M" } else { "%-d %b %H:%M" }))
+            }));
+            parts.push(HOW_TO_STOP.into());
+            if let Some(progress) = &mut self.progress {
+                progress.rest(if conflicts + troubles > 0 { YELLOW } else { GREEN }, parts);
+            }
+        }
+    }
+
+    /// Say that Drive cannot be reached, or with None that it can be again.
+    fn say_outage(&mut self, outage: Outage) {
+        let Some(progress) = self.progress.as_mut().filter(|_| self.watching_said) else { return print_outage(outage) };
+        if let Some((why, _)) = outage {
+            self.offline.get_or_insert_with(Instant::now);
+            progress.rest(YELLOW, vec!["Drive can't be reached, trying again".into(), why.into(), HOW_TO_STOP.into()]);
+        } else if let Some(since) = self.offline.take() {
+            let text = progress.green(&format!("✓ Connected to Drive again after {}", time(since.elapsed().as_secs())));
+            self.out_timed(&text);
+        }
+    }
+
     /// Sum up the transfers since the last time. `attention`: how many problems were
     /// listed before and are still there.
     fn sum_up(&mut self, all_done: bool, attention: usize) {
-        self.hide_progress();
+        self.calm();
         if let Some(text) = self.progress.as_mut().and_then(|p| p.finish(all_done, attention)) {
+            self.changed = Some(chrono::Local::now());
             self.out_timed(&text);
         }
         let (drive, mac) = std::mem::take(&mut self.summary);
         for (what, deleted) in [("Moved to Drive trash", drive), ("Deleted locally", mac)] {
             if let Some(progress) = self.progress.as_ref().filter(|_| deleted.items > 0) {
                 let text = progress.green(&format!("✓ {what}: {}", deleted.text()));
+                self.changed = Some(chrono::Local::now());
                 self.out_timed(&text);
             }
         }
     }
 
     /// Whether to start again with new settings, and what to say about it.
-    fn new_settings(&mut self) -> Option<String> {
-        match self.settings.as_mut()?.look(&*self.remote.drive) {
+    fn new_settings(&mut self) -> Result<Option<String>> {
+        let Some(settings) = &mut self.settings else { return Ok(None) };
+        Ok(match settings.look(&*self.remote.drive) {
             Reload::No => None,
             Reload::Now(text) => Some(text),
+            Reload::Stop(text) => return Err(Error::Fatal(text)),
             Reload::Warn(text) => {
                 let text = self.progress.as_ref().map_or(text.clone(), |p| p.yellow(&text));
                 self.out_timed(&text);
                 None
             }
-        }
+        })
     }
 
     /// The program ends, perhaps in the middle: say what was done and what was not.
     pub fn end(&mut self) {
+        self.hide_progress();
         self.sum_up(false, 0);
         let pending = std::mem::take(&mut self.pending);
         self.list(&pending);
@@ -974,31 +1044,50 @@ impl Sync {
             let (finished, wait) = channel::<()>();
             let follower = cursor.map(|cursor| scope.spawn(move || follow_changes(&*feed, cursor, follow, &wait)));
             let mut hired = 0;
-            // Downloads and large files are limited by the connection, small
+            // Downloads and larger files are limited by the connection, small
             // uploads by how many Drive accepts.
             let downloads = queue.iter().any(|(_, action)| *action == Download);
-            let mut large = HashSet::new();
+            let (mut large, mut large_down, mut down) = (HashSet::new(), HashSet::new(), HashSet::new());
+            let mut medium = HashMap::new(); // and large ones, with the bytes under way
             let mut going = HashMap::new(); // what is being done with each item
-            let mut large_later = VecDeque::new(); // when one of those is done
+            // With their place in the order.
+            let (mut later, mut place) = ([const { VecDeque::<(u32, (String, Action))>::new() }; 4], 0);
             let jobs = jobs; // dropped at the end, which sends the workers home
             let mut draining: Option<Instant> = None;
             loop {
                 if draining.is_some_and(|since| since.elapsed() >= self.drain) {
                     (draining, self.deadline) = (None, Some(Instant::now() + self.slice));
                 }
+                let room = self.remote.drive.room();
                 while stop.is_none() && draining.is_none() && active < workers
                     && (downloads || active - large.len() < self.remote.drive.useful())
                 {
                     let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + self.slice);
-                    if started && !(queue.is_empty() && large_later.is_empty()) && self.time_is_up(deadline) {
+                    if started && !(queue.is_empty() && later.iter().all(VecDeque::is_empty)) && self.time_is_up(deadline) {
                         draining = Some(Instant::now());
                         break;
                     }
-                    let next = if large.len() < LARGE_AT_ONCE { large_later.pop_front() } else { None };
-                    let Some((key, action)) = next.or_else(|| queue.pop_front()) else { break };
-                    let is_large = action == Upload && self.l[&key].size > LARGE;
-                    if is_large && large.len() >= LARGE_AT_ONCE {
-                        large_later.push_back((key, action));
+                    let more = medium.len() < MEDIUM_AT_ONCE || medium.values().sum::<u64>() < room;
+                    let free = [more && large.len() < LARGE_AT_ONCE, more,
+                                large_down.len() < LARGE_AT_ONCE, down.len() < self.downloads.useful()];
+                    let next = (0..later.len()).filter(|kind| free[*kind])
+                        .filter_map(|kind| Some((later[kind].front()?.0, kind))).min();
+                    let Some((key, action)) = next.and_then(|(_, kind)| later[kind].pop_front()).map(|(_, item)| item).or_else(|| queue.pop_front()) else { break };
+                    let size = match action {
+                        Upload => self.l[&key].size,
+                        Download => self.r.get(&key).map_or(0, |r| r.size),
+                        _ => 0,
+                    };
+                    let kind = match action {
+                        Upload if size > LARGE => Some(Later::LargeUpload),
+                        Upload if size > MEDIUM => Some(Later::Upload),
+                        Download if size > LARGE => Some(Later::LargeDownload),
+                        Download => Some(Later::Download),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind.filter(|kind| !free[*kind as usize]) {
+                        place += 1;
+                        later[kind as usize].push_back((place, (key, action)));
                         continue;
                     }
                     let parent = parent_of(&key);
@@ -1022,14 +1111,20 @@ impl Sync {
                                 scope.spawn(move || work(sender));
                                 hired += 1;
                             }
-                            if is_large {
-                                large.insert(key.clone());
+                            match kind {
+                                Some(Later::LargeUpload) => large.insert(key.clone()),
+                                Some(Later::LargeDownload) => large_down.insert(key.clone()),
+                                Some(Later::Download) => down.insert(key.clone()),
+                                _ => false,
+                            };
+                            if action == Upload && size > MEDIUM {
+                                medium.insert(key.clone(), size.min(PIECE));
                             }
                             let shown = self.progress.as_mut().and_then(|progress| {
                                 let entry = if action == Download { self.r.get(&key) } else { self.l.get(&key) }?;
                                 progress.start(&key, &entry.rel, entry.size)
                             });
-                            going.insert(key.clone(), action);
+                            going.insert(key.clone(), (action, Instant::now()));
                             jobs.send((key, job, shown)).expect("workers wait for jobs");
                             (active, started) = (active + 1, true);
                         }
@@ -1060,8 +1155,13 @@ impl Sync {
                     Err(RecvTimeoutError::Disconnected) => unreachable!("every transfer reports back"),
                 };
                 active -= 1;
-                let action = going.remove(&key);
+                let (action, begun) = going.remove(&key).unzip();
+                if let (true, true, Some(begun)) = (down.remove(&key), outcome.is_ok(), begun) {
+                    self.downloads.ended(begun.elapsed(), self.options.parallel);
+                }
                 large.remove(&key);
+                large_down.remove(&key);
+                medium.remove(&key);
                 if let Some(progress) = &mut self.progress {
                     progress.end(&key);
                 }
@@ -1135,7 +1235,7 @@ impl Sync {
             let on_drive = acts[key].0 == DeleteRemote;
             let entry = if on_drive { &self.r[key] } else { &self.l[key] }.clone();
             let side = if on_drive {
-                Side::Drive { path: self.local.root.join(self.path_here(key, &entry)), known: self.remote.known(&entry.id) }
+                Side::Drive { path: place(&self.local.root, &self.path_here(key, &entry)), known: self.remote.known(&entry.id) }
             } else {
                 Side::Local { id: self.state.entries.get(key).map(|b| b.id.clone()).unwrap_or_default() }
             };
@@ -1310,7 +1410,7 @@ impl Sync {
             }
             let folders = chosen.into_iter().map(|key| {
                 let entry = self.r[key].clone();
-                let path = self.local.root.join(self.path_here(key, &entry));
+                let path = place(&self.local.root, &self.path_here(key, &entry));
                 (key.clone(), entry, path)
             }).collect::<Vec<_>>();
             // Together they send no more requests at once than allowed.
@@ -1818,7 +1918,7 @@ impl Sync {
         if needed {
             self.reconcile()?;
         } else if self.remote.reading().is_none() {
-            self.hide_progress();
+            self.calm();
         }
         Ok(needed)
     }
@@ -1833,10 +1933,11 @@ impl Sync {
 
     /// While watching: Drive is read again, which can take a while.
     fn say_reading(&mut self) {
-        // What else is shown is more important.
-        if self.deleting.is_none() && self.waiting == 0 {
+        if self.watching_said {
+            self.rest(true);
+        } else if self.deleting.is_none() && self.waiting == 0 {
             if let Some(progress) = &mut self.progress {
-                progress.meanwhile("Reading the Drive folder again…", true);
+                progress.meanwhile(READING, true);
             }
         }
     }
@@ -2018,7 +2119,7 @@ impl Sync {
         if !self.more {
             // The line stays while we wait, instead of being drawn anew each time.
             if self.deleting.is_none() || self.progress.as_ref().is_some_and(Progress::is_open) {
-                self.hide_progress();
+                self.calm();
             }
             if let (Some(progress), Some(text)) = (&mut self.progress, &self.deleting) {
                 progress.meanwhile(text, self.watching_said);
@@ -2068,9 +2169,12 @@ impl Sync {
             }
             self.show_notes(notes, summary);
             if self.watching && self.progress.is_some() && self.waiting == 0 && !self.watching_said {
-                self.out("\nWatching for changes… (Ctrl+C to stop)\n");
-                self.watching_said = true;
+                self.watching_said = true; // the last line says so, see `rest`
             }
+            if self.waiting == 0 && !self.more {
+                self.deleting = None; // done, so the last line may be shown again
+            }
+            self.standing = self.stand();
         }
         // Nothing below is needed until the next pass.
         (self.l, self.r) = (Entries::new(), Entries::new());
@@ -2282,6 +2386,21 @@ impl Sync {
         news
     }
 
+    /// What is in sync, and what is not.
+    fn stand(&self) -> Standing {
+        let Some(notes) = self.last_notes.as_ref().filter(|_| self.watching && self.progress.is_some()) else { return Standing::default() };
+        let (files, folders) = self.in_sync(notes);
+        let wrong = || self.problems_in(notes).filter(|(_, reason)| !is_kept(reason));
+        let conflicts = wrong().filter(|(_, reason)| reason.ends_with(RESOLVE)).count();
+        Standing { files, folders, conflicts, troubles: wrong().count() - conflicts }
+    }
+
+    /// Files and folders that are the same on both sides.
+    fn in_sync(&self, notes: &Reasons) -> (usize, usize) {
+        let both = self.state.entries.iter().filter(|(key, _)| !notes.get(*key).is_some_and(|reason| is_kept(reason)));
+        both.fold((0, 0), |(files, folders), (_, e)| if e.kind == Kind::Dir { (files, folders + 1) } else { (files + 1, folders) })
+    }
+
     /// `summary`: what was transferred has just been summed up.
     fn show_notes(&mut self, notes: Reasons, summary: bool) {
         let changed = self.last_notes.as_ref() != Some(&notes);
@@ -2292,12 +2411,8 @@ impl Sync {
         let solved = !self.watching_said || self.last_notes.as_ref().is_some_and(wrong);
         if changed && solved && !wrong(&notes) && self.waiting == 0 && !self.more && !summary {
             if let Some(progress) = &self.progress {
-                let both = |key: &str| !notes.get(key).is_some_and(|reason| is_kept(reason));
-                let both: Vec<&Entry> = self.state.entries.iter().filter(|(key, _)| both(key)).map(|(_, e)| e).collect();
-                let folders = both.iter().filter(|e| e.kind == Kind::Dir).count();
-                let count = |n, what| format!("{} {what}{}", grouped(n), if n == 1 { "" } else { "s" });
-                let files = count(both.len() - folders, "file");
-                let text = progress.green(&format!("✓ In sync: {files}, {}", count(folders, "folder")));
+                let (files, folders) = self.in_sync(&notes);
+                let text = progress.green(&format!("✓ In sync: {}, {}", count(files, "file"), count(folders, "folder")));
                 self.out_timed(&text);
             } else {
                 self.out(if self.options.apply { "In sync." } else { "Preview complete." });
@@ -2323,6 +2438,24 @@ fn trouble<'a>(failures: impl Iterator<Item = &'a Failure>) -> Option<String> {
     Some(format!("{} {what}{} could not be {verb}", failures.len(), if failures.len() == 1 { "" } else { "s" }))
 }
 
+/// "1,200 files"
+fn count(n: usize, what: &str) -> String {
+    format!("{} {what}{}", grouped(n), if n == 1 { "" } else { "s" })
+}
+
+const READING: &str = "Reading the Drive folder again…";
+const HOW_TO_STOP: &str = "Ctrl+C to stop";
+
+/// How both sides were after the last look at them.
+#[derive(Clone, Copy, Default)]
+struct Standing {
+    files: usize,
+    folders: usize,
+    conflicts: usize,
+    /// Other items that need attention.
+    troubles: usize,
+}
+
 /// How far the deletions are.
 struct Counting {
     what: &'static str,
@@ -2337,21 +2470,36 @@ pub type Sleep<'a> = &'a dyn Fn(Duration) -> Result<()>;
 
 /// Run action, waiting out temporary outages with a growing delay.
 pub fn persist<T>(attempts: Option<u32>, sleep: Sleep, mut action: impl FnMut() -> Result<T>) -> Result<T> {
+    persist_with(&mut (), attempts, sleep, |_| action(), |_, outage| print_outage(outage))
+}
+
+/// Why Drive cannot be reached, and when it is tried again. None once it can be.
+type Outage<'a> = Option<(&'a str, Duration)>;
+
+fn print_outage(outage: Outage) {
+    match outage {
+        Some((why, delay)) => println!("Drive unavailable ({why}); retrying in {}s...", delay.as_secs()),
+        None => println!("Reconnected to Drive."),
+    }
+}
+
+fn persist_with<C, T>(with: &mut C, attempts: Option<u32>, sleep: Sleep, mut action: impl FnMut(&mut C) -> Result<T>,
+                      say: impl Fn(&mut C, Outage)) -> Result<T> {
     let (mut delay, mut tries) = (Duration::from_secs(5), 0);
     loop {
-        match action() {
+        match action(with) {
             Err(Error::Temporary(why)) => {
                 tries += 1;
                 if attempts.is_some_and(|max| tries >= max) {
                     return Err(Error::Temporary(why));
                 }
                 delay = (delay * 2).min(LONGEST_OUTAGE_WAIT);
-                println!("Drive unavailable ({why}); retrying in {}s...", delay.as_secs());
+                say(with, Some((&why, delay)));
                 sleep(delay)?;
             }
             Ok(value) => {
                 if tries > 0 {
-                    println!("Reconnected to Drive.");
+                    say(with, None);
                 }
                 return Ok(value);
             }
@@ -2370,13 +2518,13 @@ const SOON: Duration = Duration::from_secs(1);
 pub fn watch(sync: &mut Sync, changes: &mut dyn LocalChanges, interval: Duration, sleep: Sleep) -> Result<String> {
     let (mut local_changed, mut hurried) = (true, 0);
     loop {
-        persist(None, sleep, || {
+        persist_with(sync, None, sleep, |sync| {
             sync.check(local_changed).inspect_err(|e| sync.interrupted(e))
-        })?;
+        }, Sync::say_outage)?;
         // Look again soon if something is unfinished, but not forever.
         hurried = if sync.waiting > 0 { hurried + 1 } else { 0 };
         let soon = sync.local.settle + Duration::from_millis(100);
-        if let Some(text) = sync.new_settings() {
+        if let Some(text) = sync.new_settings()? {
             return Ok(text);
         }
         if sync.more {
@@ -2391,6 +2539,8 @@ pub fn watch(sync: &mut Sync, changes: &mut dyn LocalChanges, interval: Duration
             let reading = sync.remote.reading();
             if reading.is_some_and(|time| time >= SOON) {
                 sync.say_reading();
+            } else {
+                sync.rest(false);
             }
             let most = if reading.is_some() { SOON } else { SETTINGS };
             let piece = if reading.is_some() || sync.settings.is_some() { end.min(Instant::now() + most) } else { end };
@@ -2398,7 +2548,7 @@ pub fn watch(sync: &mut Sync, changes: &mut dyn LocalChanges, interval: Duration
             if piece == end || (local_changed && changes.knows()) || sync.remote.has_read() {
                 break;
             }
-            if let Some(text) = sync.new_settings() {
+            if let Some(text) = sync.new_settings()? {
                 return Ok(text);
             }
         }

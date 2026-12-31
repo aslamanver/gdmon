@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -67,6 +68,10 @@ static STOP: AtomicBool = AtomicBool::new(false);
 /// Ask the program to stop at the next safe point. Returns true if already asked.
 pub fn request_stop() -> bool {
     STOP.swap(true, Ordering::SeqCst)
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 pub fn check_stop() -> Result<()> {

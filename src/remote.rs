@@ -5,6 +5,7 @@ use crate::error::{check_stop, Error, Result};
 use crate::listing;
 use crate::local::md5_of;
 use crate::paths::{ignored, join, key_of, Entries, Entry, Kind};
+use crate::system;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -635,6 +636,8 @@ impl Remote {
                     hold(format!("Drive has {} items with this name; rename one", group.len()));
                 } else if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
                     hold("this Drive name cannot be used as a local filename".into());
+                } else if system::bad_name(name) {
+                    hold("Windows does not allow this name; rename it on Drive".into());
                 } else if meta.is_folder() {
                     queue.push_back((&meta.id, rel.clone(), key.clone()));
                     view.entries.insert(key, Entry { id: meta.id.clone(), ..Entry::dir(rel) });

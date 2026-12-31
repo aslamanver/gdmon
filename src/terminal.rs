@@ -4,9 +4,11 @@
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
+use crate::system::{self, Keyboard};
 
 /// While the window is open: how the keyboard was set before, if it was changed.
-static WINDOW: Mutex<Option<Option<libc::termios>>> = Mutex::new(None);
+static WINDOW: Mutex<Option<Option<Keyboard>>> = Mutex::new(None);
 
 /// Have the terminal send us the mouse wheel, which we ignore. Otherwise it would
 /// scroll away from the window, to what was printed before.
@@ -23,19 +25,17 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 
 /// Columns and rows.
 pub fn size() -> (usize, usize) {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    let known = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
-    if known && size.ws_col > 0 && size.ws_row > 0 { (size.ws_col.into(), size.ws_row.into()) } else { (80, 24) }
+    system::terminal_size().filter(|(columns, rows)| *columns > 0 && *rows > 0).unwrap_or((80, 24))
 }
 
 /// Can text be drawn over here?
 pub fn can_draw() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("TERM").is_some_and(|t| t != "dumb")
+    std::io::stdout().is_terminal() && system::can_draw()
 }
 
 /// Is this the program that the terminal belongs to at the moment?
 pub fn is_ours() -> bool {
-    std::io::stdin().is_terminal() && unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+    std::io::stdin().is_terminal() && system::in_front()
 }
 
 /// Like `draw`, but keeps what was typed.
@@ -54,7 +54,7 @@ pub fn draw(text: &str) {
     // would get through any more.
     let window = WINDOW.try_lock().is_ok_and(|window| matches!(*window, Some(Some(_))));
     if window || KEYS.try_lock().is_ok_and(|keys| keys.is_some()) {
-        unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+        system::forget_typed();
     }
 }
 
@@ -78,15 +78,15 @@ pub fn window(open: bool) {
         write(OLD_TITLE);
         if let Some(before) = keyboard {
             // Scrolling may still be on its way to us.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
             // Also forgets the keys that were pressed meanwhile.
-            unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &before) };
+            system::restore(&before);
         }
     }
 }
 
 /// How the keyboard was set before a line that keys would push out of place.
-static KEYS: Mutex<Option<libc::termios>> = Mutex::new(None);
+static KEYS: Mutex<Option<Keyboard>> = Mutex::new(None);
 
 /// Ignore the keys that are pressed, except Ctrl+C, or go back to normal.
 pub fn quiet(on: bool) {
@@ -99,57 +99,28 @@ pub fn quiet(on: bool) {
         }
     } else if let Some(before) = keys.take() {
         // Also forgets the keys that were pressed meanwhile.
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &before) };
+        system::restore(&before);
     }
 }
 
-/// Do not show the keys that are pressed. Ctrl+C still works; Ctrl+Z does not,
-/// because it would leave the shell in our window.
-fn quiet_keyboard(lines: bool) -> Option<libc::termios> {
-    let mut before: libc::termios = unsafe { std::mem::zeroed() };
-    if !is_ours() || unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut before) } != 0 {
-        return None;
-    }
-    let mut quiet = before;
-    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
-    if !lines {
-        quiet.c_lflag &= !libc::ICANON;
-    }
-    // No beeps when a lot is scrolled at once.
-    quiet.c_iflag &= !libc::IMAXBEL;
-    quiet.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
-    #[cfg(target_os = "macos")]
-    {
-        quiet.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
-    }
-    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) };
-    Some(before)
+/// None if the terminal belongs to another program.
+fn quiet_keyboard(lines: bool) -> Option<Keyboard> {
+    if is_ours() { system::quiet_keyboard(lines) } else { None }
 }
 
 /// What was typed, after waiting a moment for it; None if the terminal is gone.
 /// The keyboard must be `quiet`, or only whole lines arrive.
 pub fn typed() -> std::io::Result<Option<Vec<u8>>> {
-    let ready = |wait: i32| {
-        let mut input = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-        unsafe { libc::poll(&mut input, 1, wait) > 0 }
-    };
     let mut found = Vec::new();
     let mut wait = 100;
     // Esc alone cancels, but it also begins what the arrow keys send, and that
     // may arrive in pieces.
-    while (found.is_empty() || found.ends_with(b"\x1b") || found.ends_with(b"\x1b[")) && ready(wait) {
-        let mut buffer = [0u8; 256];
-        match unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) } {
-            n if n > 0 => found.extend_from_slice(&buffer[..n as usize]),
-            0 => return Ok(None),
-            _ => {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
+    while found.is_empty() || found.ends_with(b"\x1b") || found.ends_with(b"\x1b[") {
+        match system::typed(&mut found, Duration::from_millis(wait))? {
+            None => return Ok(None),
+            Some(false) => break,
+            Some(true) => wait = 50,
         }
-        wait = 50;
     }
     Ok(Some(found))
 }

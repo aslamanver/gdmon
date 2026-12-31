@@ -4,6 +4,7 @@
 //! They can be merged, delayed or dropped, so they are never trusted further.
 
 use crate::error::{check_stop, Result};
+use crate::system;
 use crate::paths::{ignored, key_of, IGNORE_FILE};
 use notify::{Event, EventHandler, RecommendedWatcher, RecursiveMode, Watcher as _};
 use std::path::{Path, PathBuf};
@@ -62,6 +63,9 @@ impl EventHandler for Handler {
             // Our own scans read files; that is not a change.
             Ok(event) if event.kind.is_access() && !event.need_rescan() => {}
             Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+                if system::only_folders(&event) {
+                    return;
+                }
                 self.noticed.store(true, Ordering::Relaxed);
                 if self.queue.try_send(event.paths).is_err() {
                     self.lost.store(true, Ordering::SeqCst);
@@ -109,7 +113,7 @@ impl Watcher {
         if rel == IGNORE_FILE {
             return true; // it is not synced, but says what is
         }
-        let rel = key_of(rel);
+        let rel = key_of(&system::rel(rel));
         let ends = rel.match_indices('/').map(|(i, _)| i).chain([rel.len()]);
         !ends.into_iter().any(|end| ignored(&rel[..end], patterns))
     }

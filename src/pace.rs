@@ -107,9 +107,160 @@ impl Pace {
     }
 }
 
+/// Have this many seconds' worth of files under way. More of them would not arrive
+/// any sooner, only all of them late.
+const UNDER_WAY: f64 = 20.0;
+/// As long as the speed of the connection is not known.
+const UNKNOWN: u64 = 16_000_000;
+/// They are held in memory.
+const MOST: u64 = 256_000_000;
+/// The best speed within this time counts: it drops too when there is little to send.
+const REMEMBER: Duration = Duration::from_secs(60);
+
+/// How many bytes of files to send at once, by the speed of the connection.
+#[derive(Default)]
+pub struct Flow {
+    /// Bytes sent until recent moments.
+    sent: VecDeque<(Instant, u64)>,
+    /// Bytes per second: the best one first, then the best one after that, and so on.
+    best: VecDeque<(Instant, f64)>,
+}
+
+impl Flow {
+    /// Whether it is time to measure again.
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.sent.back().is_none_or(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_millis(100))
+    }
+
+    pub fn measure(&mut self, now: Instant, sent: u64) {
+        while self.sent.len() > 1 && now.saturating_duration_since(self.sent[1].0) >= Duration::from_secs(2) {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((now, sent));
+        let (then, before) = self.sent[0];
+        let seconds = now.saturating_duration_since(then).as_secs_f64();
+        let speed = sent.saturating_sub(before) as f64 / seconds.max(0.001);
+        while self.best.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) > REMEMBER) {
+            self.best.pop_front();
+        }
+        if seconds >= 0.5 && speed > 0.0 {
+            while self.best.back().is_some_and(|(_, s)| *s <= speed) {
+                self.best.pop_back();
+            }
+            self.best.push_back((now, speed));
+        }
+    }
+
+    pub fn room(&self) -> u64 {
+        self.best.front().map_or(UNKNOWN, |(_, speed)| ((speed * UNDER_WAY) as u64).min(MOST))
+    }
+}
+
+/// So many downloads at once in the beginning: even a slow line brings small files in time.
+const BEGIN: usize = 24;
+/// And always this many.
+const FEW: usize = 8;
+/// While downloads take no longer than this, more of them at once do no harm.
+const QUICK: Duration = Duration::from_secs(2);
+/// And when they take longer than this, there are too many for the connection.
+const SLOW: Duration = Duration::from_secs(5);
+
+/// How many downloads to have under way. On a slow line many at once would all
+/// take so long that they are cut off and begin again.
+#[derive(Clone, Copy)]
+pub struct Downloads(usize);
+
+impl Default for Downloads {
+    fn default() -> Self {
+        Downloads(BEGIN)
+    }
+}
+
+impl Downloads {
+    pub fn useful(&self) -> usize {
+        self.0
+    }
+
+    /// Three more for each quick one, so on a fast line there are soon many.
+    pub fn ended(&mut self, took: Duration, most: usize) {
+        if took <= QUICK {
+            self.0 = (self.0 + 3).min(most.max(FEW));
+        } else if took >= SLOW {
+            self.0 = (self.0 - 1).max(FEW);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files of this size over a line of this speed; the rest of each download takes
+    /// 300 ms. Returns the most at once and the seconds for all of them.
+    fn simulate_downloads(files: usize, size: f64, speed: f64, begin: usize) -> (usize, f64) {
+        let (mut now, mut left, mut most, mut downloads) = (0.0, files, 0, Downloads(begin));
+        let mut active: Vec<(f64, f64)> = Vec::new(); // when it began, bytes left
+        while left > 0 || !active.is_empty() {
+            while left > 0 && active.len() < downloads.useful() {
+                active.push((now, size));
+                left -= 1;
+            }
+            most = most.max(active.len());
+            now += 0.05;
+            let busy = active.iter().filter(|(begun, _)| now - begun > 0.3).count().max(1) as f64;
+            active.retain_mut(|(begun, rest)| {
+                *rest -= if now - *begun > 0.3 { speed * 0.05 / busy } else { 0.0 };
+                if *rest <= 0.0 {
+                    downloads.ended(Duration::from_secs_f64(now - *begun), 200);
+                }
+                *rest > 0.0
+            });
+        }
+        (most, now)
+    }
+
+    #[test]
+    fn as_many_downloads_as_the_line_can_take() {
+        // On a very slow line only a few, which takes no longer than the line needs.
+        let (most, seconds) = simulate_downloads(200, 40_000.0, 60_000.0, BEGIN);
+        assert!(most == BEGIN && seconds < 145.0, "{most} {seconds}");
+        // On a fast line soon all, and nearly as fast as all of them from the start.
+        let (most, seconds) = simulate_downloads(5000, 3_000.0, 50_000_000.0, BEGIN);
+        let (_, all) = simulate_downloads(5000, 3_000.0, 50_000_000.0, 200);
+        assert!(most == 200 && seconds < all + 2.5, "{most} {seconds} {all}");
+        // In between, still as fast as the line allows.
+        let (most, seconds) = simulate_downloads(2000, 40_000.0, 1_000_000.0, BEGIN);
+        let (_, all) = simulate_downloads(2000, 40_000.0, 1_000_000.0, 200);
+        assert!((20..150).contains(&most) && seconds < all + 2.5, "{most} {seconds} {all}");
+
+        let mut downloads = Downloads::default();
+        (0..50).for_each(|_| downloads.ended(QUICK, 30));
+        assert_eq!(downloads.useful(), 30, "never more than wanted");
+        (0..50).for_each(|_| downloads.ended(SLOW, 30));
+        assert_eq!(downloads.useful(), FEW);
+    }
+
+    #[test]
+    fn as_much_under_way_as_the_line_can_take() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut flow = Flow::default();
+        assert_eq!(flow.room(), UNKNOWN);
+        let mut sent = 0;
+        // Bytes per second, seconds, and what there is room for in the end.
+        let mut ms = 0;
+        for (speed, seconds, room) in [(1_000_000, 5, 20_000_000), (100_000_000, 5, MOST), (1_000_000, 30, MOST),
+                                       (1_000_000, 40, 20_000_000), (0, 30, 20_000_000), (0, 40, UNKNOWN), (5_000_000, 5, 100_000_000)] {
+            for _ in 0..seconds * 5 {
+                (ms, sent) = (ms + 200, sent + speed / 5);
+                assert!(flow.is_due(at(ms)));
+                flow.measure(at(ms), sent);
+                assert!(!flow.is_due(at(ms + 50)));
+            }
+            assert!(flow.room().abs_diff(room) <= room / 100, "{speed} for {seconds} s: {}", flow.room());
+        }
+        assert!(flow.sent.len() < 15 && flow.best.len() < 400);
+    }
 
     /// Two minutes against a server that accepts only so many requests per
     /// second. Returns the share of them that was used, and the share refused

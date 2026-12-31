@@ -1,6 +1,7 @@
-//! `--setup`: ask for the settings of a new folder one by one, or show those of a
-//! folder that is set up, to change any of them. They are in .drive and .driveignore.
+//! `--setup`: ask for the settings of a new folder one by one, or show those of a folder
+//! that has a .drive file, to change any of them. They are in .drive and .driveignore.
 
+use crate::accounts::same;
 use crate::config::{self, Config, Deletions, Direction, FILE};
 use crate::drive::{path_of, Drive, Meta};
 use crate::error::{check_stop, Error, Result};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 const DIM: &str = "2";
+const UNDERLINED: &str = "2;4";
 
 /// Columns for the names, so that all values and descriptions begin below each other.
 const NAMES: usize = 16;
@@ -101,10 +103,11 @@ impl Steps {
 
 // --- the questions, each with the answer that holds now
 
+const WHICH_ACCOUNT: &str = "Which Google account should this folder use?";
 const WHICH_FOLDER: &str = "Which folder in My Drive?";
 const WHICH_WAY: &str = "Which way to sync?";
 const DELETIONS: &str = "Sync deletions too?";
-const COMMON: &str = "Skip common files?";
+const COMMON: &str = "Ignore common files?";
 const AT_ONCE: &str = "How many files at once?";
 const HOW_OFTEN: &str = "How often to check Drive?";
 const HOW_LONG: &str = "How long to keep deleted or replaced files?";
@@ -181,6 +184,110 @@ fn days(days: u32) -> String {
         0 => "Forever".into(),
         1 => "1 day".into(),
         n => format!("{n} days"),
+    }
+}
+
+// --- the Google account
+
+/// An account that is signed in, its Drive, and what was already asked for from there.
+pub struct Session {
+    pub account: String,
+    pub drive: Arc<dyn Drive>,
+    pub early: Early,
+}
+
+/// What came of opening an account.
+pub enum Opened {
+    Yes(Session),
+    /// Why not; empty if the user would rather not.
+    No(String),
+}
+
+/// The Google accounts on this computer.
+pub trait Accounts {
+    /// The email addresses of those that are signed in.
+    fn list(&self) -> Result<Vec<String>>;
+    /// Use this account, if it is signed in. Whether that is still good turns out later.
+    fn saved(&self, email: &str) -> Result<Option<Session>>;
+    /// Have the user sign in with the browser, to this account or to any.
+    fn sign_in(&self, email: Option<&str>) -> Result<Opened>;
+}
+
+/// The lines to choose an account from, and the address in each of them. The last one
+/// adds an account.
+fn account_rows(mut emails: Vec<String>, now: &str, expired: &[String]) -> (Vec<Row>, Vec<String>) {
+    let signed_in = emails.len();
+    if !now.is_empty() && !emails.iter().any(|email| same(email, now)) {
+        emails.push(now.into());
+    }
+    let mut rows: Vec<Row> = emails.iter().enumerate().map(|(i, email)| {
+        let out = i >= signed_in || expired.iter().any(|e| same(e, email));
+        let notes = [(same(email, now), "(current)"), (out, "signed out, opens your browser")];
+        let notes: String = notes.into_iter().filter(|(on, _)| *on).map(|(_, note)| format!("  {note}")).collect();
+        let name = clean(email);
+        Row { name: name.len(), text: format!("{name}{notes}"), quiet: false, fixed: false, heading: false }
+    }).collect();
+    let add = if rows.is_empty() { "Add an account" } else { "Add another account" };
+    rows.push(Row { name: add.len(), text: format!("{add}  opens your browser"), quiet: false, fixed: false, heading: false });
+    (rows, emails)
+}
+
+/// Have an account chosen, even if there is only one, and sign in if needed. None to
+/// go back. `begin` empties the screen for it. `expired` are those whose sign-in turned out to be no longer good.
+fn ask_account(console: &Console, begin: &dyn Fn(), title: Title, accounts: &dyn Accounts, now: &str, expired: &mut Vec<String>) -> Result<Option<Session>> {
+    let mut at = None;
+    loop {
+        let (rows, emails) = account_rows(accounts.list()?, now, expired);
+        let first = at.unwrap_or_else(|| emails.iter().position(|email| same(email, now)).unwrap_or(0));
+        let Some(chosen) = (console.choose)(Menu::new(title.clone(), rows, first))? else { return Ok(None) };
+        at = Some(chosen);
+        begin();
+        (console.say)("");
+        let email = emails.get(chosen).map(String::as_str);
+        let saved = match email {
+            Some(email) if !expired.iter().any(|e| same(e, email)) => accounts.saved(email)?,
+            _ => None,
+        };
+        let opened = saved.map_or_else(|| accounts.sign_in(email), |session| Ok(Opened::Yes(session)))?;
+        begin();
+        match opened {
+            Opened::Yes(session) => {
+                expired.retain(|email| !same(email, &session.account));
+                return Ok(Some(session));
+            }
+            Opened::No(why) if why.is_empty() => {}
+            Opened::No(why) => (console.say)(&format!("\n  {}", paint(console.color, "31", &format!("✗ {why}")))),
+        }
+    }
+}
+
+/// Which account to sign out; None to change nothing.
+pub fn ask_sign_out(console: &Console, emails: &[String]) -> Result<Option<String>> {
+    let mut rows: Vec<Row> = emails.iter().map(|email| Row::answer(&clean(email), "")).collect();
+    rows.push(Row::answer("Cancel", ""));
+    let at = (console.choose)(Menu::new(only("Which Google account do you want to sign out?"), rows, 0))?;
+    Ok(at.and_then(|at| emails.get(at)).cloned())
+}
+
+/// The ID and the path of a Drive folder.
+type Folder = (String, String);
+
+/// Have an account chosen, together with one of its folders if `ask` says so for this
+/// account. None to leave everything as it is.
+fn switch(console: &Console, accounts: &dyn Accounts, now: &str, ask: impl Fn(&str) -> bool, expired: &mut Vec<String>) -> Result<Option<(Session, Option<Folder>)>> {
+    loop {
+        let Some(new) = ask_account(console, console.clear, only(WHICH_ACCOUNT), accounts, now, expired)? else { return Ok(None) };
+        if !ask(&new.account) {
+            return Ok(Some((new, None)));
+        }
+        match ask_folder(console, console.clear, only(WHICH_FOLDER), &*new.drive, &new.early, "") {
+            // Turns out only now.
+            Err(Error::Auth(_)) => {
+                expired.push(new.account);
+                (console.clear)();
+            }
+            folder => return Ok(folder?.map(|folder| (new, Some(folder)))),
+        }
     }
 }
 
@@ -261,6 +368,13 @@ impl Early {
         Early { id: id.into(), old: Soon::new(old_from), top: Soon::new(top_from) }
     }
 
+    /// Nothing but this error, for tests.
+    pub fn failed(id: &str, error: impl Fn() -> Error) -> Early {
+        let ((send_old, old_from), (send_top, top_from)) = (channel(), channel());
+        let _ = (send_old.send(Err(error())), send_top.send(Err(error())));
+        Early { id: id.into(), old: Soon::new(old_from), top: Soon::new(top_from) }
+    }
+
     /// Ask now and wait for it.
     pub fn now(drive: &dyn Drive, id: &str) -> Early {
         let ((send_old, old_from), (send_top, top_from)) = (channel(), channel());
@@ -320,7 +434,7 @@ fn top_folders(drive: &dyn Drive) -> Result<Top> {
 
 /// The ID and the path of the chosen folder. `now` is the ID of the one to begin at,
 /// and `begin` empties the screen for it.
-fn ask_folder(console: &Console, begin: &dyn Fn(), title: Title, drive: &dyn Drive, early: &Early, now: &str) -> Result<Option<(String, String)>> {
+fn ask_folder(console: &Console, begin: &dyn Fn(), title: Title, drive: &dyn Drive, early: &Early, now: &str) -> Result<Option<Folder>> {
     loop {
         let Some(at) = (console.choose)(Menu::of_folders(title.clone(), early, now)?)? else { return Ok(None) };
         let Some(((top, folders), elsewhere)) = early.folders()? else { return Ok(None) };
@@ -352,17 +466,27 @@ fn ask_folder(console: &Console, begin: &dyn Fn(), title: Title, drive: &dyn Dri
     }
 }
 
-/// Returns false if nothing was changed because the user did not want to.
-pub fn run(root: &Path, drive: &dyn Drive, early: &Early, console: &Console) -> Result<bool> {
-    let old = config::saved(root)?;
-    if old.folder_id.is_empty() { first_time(root, old, drive, early, console) } else { change(root, old, drive, early, console) }
+/// Which account to use for a folder that has none yet.
+pub fn ask_first_account(console: &Console, accounts: &dyn Accounts) -> Result<Option<Session>> {
+    ask_account(console, console.clear, only(WHICH_ACCOUNT), accounts, "", &mut Vec::new())
+}
+
+/// Ask for everything if there is no .drive file, or show the settings. Returns false if nothing was changed because the user
+/// did not want to.
+pub fn run(root: &Path, accounts: &dyn Accounts, console: &Console) -> Result<bool> {
+    let saved = config::saved(root)?;
+    if !config::exists(root) {
+        return first_time(root, saved, accounts, console);
+    }
+    let session = if saved.account.is_empty() { None } else { accounts.saved(&saved.account)? };
+    change(root, saved, session, accounts, console)
 }
 
 /// Changes that are not saved yet.
 #[derive(Default)]
 struct Edits {
-    /// The ID and the path.
-    folder: Option<(String, String)>,
+    account: Option<String>,
+    folder: Option<Folder>,
     direction: Option<Direction>,
     deletions: Option<Deletions>,
     /// Create .driveignore.
@@ -394,14 +518,20 @@ fn keep_in(config: &Config) -> u32 {
 }
 
 impl Edits {
+    /// The defaults, which for a new folder include the rules for common files.
+    fn new(root: &Path, saved: &Config) -> Edits {
+        Edits { rules: saved.folder_id.is_empty() && !config::has_rules(root), ..Edits::default() }
+    }
+
     fn count(&self) -> usize {
-        [self.folder.is_some(), self.direction.is_some(), self.deletions.is_some(), self.rules, self.parallel.is_some(),
+        [self.account.is_some(), self.folder.is_some(), self.direction.is_some(), self.deletions.is_some(), self.rules, self.parallel.is_some(),
          self.interval.is_some(), self.keep.is_some()].into_iter().filter(|changed| *changed).count()
     }
 
     /// The rules first: a sync that is running must not see the new settings without them.
     fn save(&self, root: &Path) -> Result<()> {
         let mut lines: Vec<(&str, Option<String>)> = Vec::new();
+        lines.extend(self.account.as_ref().map(|email| ("account", Some(email.clone()))));
         lines.extend(self.folder.as_ref().map(|(id, _)| ("folder_id", Some(id.clone()))));
         lines.extend(self.direction.map(|d| ("direction", Some(d.name().into()))));
         lines.extend(self.deletions.map(|d| ("deletions", Some(d.name().into()))));
@@ -419,19 +549,32 @@ impl Edits {
 }
 
 /// Ask one question after the other. Nothing is saved before the last one.
-fn first_time(root: &Path, old: Config, drive: &dyn Drive, early: &Early, console: &Console) -> Result<bool> {
+fn first_time(root: &Path, old: Config, accounts: &dyn Accounts, console: &Console) -> Result<bool> {
     let had_rules = config::has_rules(root);
-    let mut steps = Steps { now: 0, of: if had_rules { 4 } else { 5 } };
-    let mut edits = Edits::default();
+    let mut steps = Steps { now: 0, of: if had_rules { 5 } else { 6 } };
     let begin = || {
         (console.clear)();
         console.note("Local folder", &config::short(root), "");
     };
-    begin();
-
-    let Some((id, path)) = ask_folder(console, &begin, steps.title(WHICH_FOLDER), drive, early, "")? else { return Ok(false) };
-    console.note("Drive folder", &path, "");
-    edits.folder = Some((id, path));
+    let (which_account, which_folder, mut expired) = (steps.title(WHICH_ACCOUNT), steps.title(WHICH_FOLDER), Vec::new());
+    let (account, folder) = loop {
+        begin();
+        let Some(Session { account, drive, early }) = ask_account(console, &begin, which_account.clone(), accounts, "", &mut expired)? else { return Ok(false) };
+        let begin = || {
+            begin();
+            console.note("Google account", &clean(&account), "");
+        };
+        begin();
+        match ask_folder(console, &begin, which_folder.clone(), &*drive, &early, "") {
+            Err(Error::Auth(_)) => expired.push(account), // turns out only now
+            folder => match folder? {
+                Some(folder) => break (account, folder),
+                None => return Ok(false),
+            },
+        }
+    };
+    console.note("Drive folder", &folder.1, "");
+    let mut edits = Edits { account: Some(account), folder: Some(folder), ..Edits::default() };
 
     let Some(direction) = ask_direction(console, steps.title(WHICH_WAY), direction_in(&old))? else { return Ok(false) };
     let (name, meaning) = &directions()[place(direction)];
@@ -444,11 +587,11 @@ fn first_time(root: &Path, old: Config, drive: &dyn Drive, early: &Early, consol
     edits.deletions = differs(deletions, deletions_in(&old));
 
     if had_rules {
-        console.note("Skip files", "Your .driveignore", "stays as it is");
+        console.note("Ignore files", "Your .driveignore", "stays as it is");
     } else {
         let Some(common) = ask_common(console, steps.title(COMMON), true)? else { return Ok(false) };
         let (name, meaning) = if common { ("Yes", "listed in .driveignore") } else { ("No", "sync everything") };
-        console.note("Skip files", name, meaning);
+        console.note("Ignore files", name, meaning);
         edits.rules = common;
     }
 
@@ -476,11 +619,12 @@ fn first_time(root: &Path, old: Config, drive: &dyn Drive, early: &Early, consol
     edits.save(root).map(|()| true)
 }
 
-// --- the settings of a folder that is set up
+// --- the settings
 
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
     Local,
+    Account,
     Drive,
     Direction,
     Deletions,
@@ -489,16 +633,21 @@ enum Item {
     Interval,
     Keep,
     Space,
+    /// The names of the columns.
+    Head,
     Save,
     Reset,
 }
 
-const ITEMS: [Item; 12] = [Item::Local, Item::Drive, Item::Space, Item::Direction, Item::Deletions, Item::Skip,
-                           Item::Parallel, Item::Interval, Item::Keep, Item::Space, Item::Save, Item::Reset];
+const ITEMS: [Item; 14] = [Item::Local, Item::Account, Item::Drive, Item::Space, Item::Head, Item::Direction, Item::Deletions,
+                           Item::Parallel, Item::Interval, Item::Keep, Item::Skip, Item::Space, Item::Save, Item::Reset];
+
+/// Where the mark is at first: the first line that can be changed.
+const START: usize = 1;
 
 /// The lines of the table: the settings, what they are by default, and what else they
 /// could be. The ignore list in .drive is for those who edit that file. A star marks what is not saved yet.
-fn table(root: &Path, saved: &Config, edits: &Edits, (path, about): (&str, &str)) -> Vec<Row> {
+fn table(root: &Path, saved: &Config, edits: &Edits, signed_in: bool, (path, about): (&str, &str)) -> Vec<Row> {
     let count = |text: &str| match rules_in(text).count() {
         0 => "None".into(),
         1 => "1 rule".into(),
@@ -507,12 +656,21 @@ fn table(root: &Path, saved: &Config, edits: &Edits, (path, about): (&str, &str)
     let row = |label: &str, value: &str, changed: bool, default: &str, choices: &str| {
         let value = format!("{value}{}", if changed { " *" } else { "" });
         let first = format!("{label:<NAMES$}{value:<VALUES$}  ");
-        Row { name: first.len(), text: format!("{first}{default:<DEFAULTS$}  {choices}").trim_end().into(), quiet: true, fixed: false }
+        Row { name: first.len(), text: format!("{first}{default:<DEFAULTS$}  {choices}").trim_end().into(), quiet: true, fixed: false, heading: false }
     };
     let direction = edits.direction.unwrap_or(direction_in(saved));
     let deletions = edits.deletions.unwrap_or(deletions_in(saved));
     ITEMS.map(|item| match item {
         Item::Local => Row { fixed: true, ..row("Local folder", &config::short(root), false, "can't be changed here", "") },
+        Item::Account => {
+            let account = clean(edits.account.as_ref().unwrap_or(&saved.account));
+            let (value, about) = match (account.as_str(), signed_in) {
+                ("", _) => ("None", "Enter to choose one"),
+                (account, false) => (account, "signed out · Enter to sign in"),
+                (account, true) => (account, "signed in · switch or add another"),
+            };
+            row("Google account", value, edits.account.is_some(), about, "")
+        }
         Item::Drive => match &edits.folder {
             Some((_, path)) => row("Drive folder", path, true, "", ""),
             None => row("Drive folder", path, false, about, ""),
@@ -522,13 +680,15 @@ fn table(root: &Path, saved: &Config, edits: &Edits, (path, about): (&str, &str)
         Item::Skip => {
             let common = count(config::RULES);
             let rules = if edits.rules { common.clone() } else { count(&read_rules(root).ok().flatten().unwrap_or_default()) };
-            row("Skip files", &rules, edits.rules, &common, if config::has_rules(root) { "Names, in .driveignore" } else { "Common files / None" })
+            row("Ignore files", &rules, edits.rules, &common, if config::has_rules(root) { "Names, in .driveignore" } else { "Common files / None" })
         }
         Item::Parallel => row("Files at once", &at_once(edits.parallel.unwrap_or(saved.parallel)), edits.parallel.is_some(), "Auto", &format!("Auto / 1-{}", config::MAX_PARALLEL)),
         Item::Interval => row("Check every", &seconds(edits.interval.unwrap_or(interval_in(saved))), edits.interval.is_some(), "5 seconds", "1-86400 seconds"),
         Item::Keep => row("Keep deleted", &days(edits.keep.unwrap_or(keep_in(saved))), edits.keep.is_some(), "3 days", "Any number of days / Forever"),
-        Item::Space => Row { text: String::new(), name: 0, quiet: true, fixed: true },
+        Item::Head => Row { text: format!("{:<width$}{:<DEFAULTS$}  Choices", "", "Default", width = NAMES + VALUES + 2), name: 0, quiet: true, fixed: true, heading: true },
+        Item::Space => Row { text: String::new(), name: 0, quiet: true, fixed: true, heading: false },
         Item::Save => Row::answer("Save", &match edits.count() {
+            _ if saved.folder_id.is_empty() && edits.folder.is_none() => "choose a Google account and a Drive folder first".into(),
             0 => "nothing changed".into(),
             1 => "1 change *".into(),
             n => format!("{n} changes *"),
@@ -542,9 +702,11 @@ fn stamps(root: &Path) -> [Option<SystemTime>; 2] {
     [FILE, IGNORE_FILE].map(|name| std::fs::metadata(root.join(name)).and_then(|m| m.modified()).ok())
 }
 
-/// Show all settings and change any of them, until they are saved.
-fn change(root: &Path, saved: Config, drive: &dyn Drive, early: &Early, console: &Console) -> Result<bool> {
-    let (saved, mut edits, mut at, mut problem) = (RefCell::new(saved), Edits::default(), 1, None);
+/// Show all settings and change any of them, until they are saved. Without a session
+/// there is no account, or it is signed out; the user can choose one here.
+fn change(root: &Path, saved: Config, mut session: Option<Session>, accounts: &dyn Accounts, console: &Console) -> Result<bool> {
+    let (mut edits, mut expired) = (Edits::new(root, &saved), Vec::new());
+    let (saved, mut at, mut problem) = (RefCell::new(saved), START, None);
     loop {
         // It may have been changed in a text editor by now.
         if let Some(config) = config::saved(root).ok().filter(|c| !c.folder_id.is_empty()) {
@@ -554,33 +716,63 @@ fn change(root: &Path, saved: Config, drive: &dyn Drive, early: &Early, console:
         if let Some(text) = problem.take() {
             (console.say)(&format!("  {}", paint(console.color, YELLOW, text)));
         }
-        let chosen = (console.choose)(settings_menu(root, &saved, &edits, early, at)?)?;
+        let menu = settings_menu(root, &saved, &edits, session.as_ref().map(|s| &s.early), at);
+        let chosen = match menu.and_then(|menu| (console.choose)(menu)) {
+            // Turns out only now. What was changed so far stays.
+            Err(Error::Auth(_)) if session.is_some() => {
+                expired.extend(session.take().map(|s| s.account));
+                continue;
+            }
+            chosen => chosen?,
+        };
         let now = saved.borrow().clone();
+        let complete = !now.folder_id.is_empty() || edits.folder.is_some();
         let direction = edits.direction.unwrap_or(direction_in(&now));
         if let Some(chosen) = chosen {
             at = chosen;
         }
         (console.clear)();
         match chosen.map(|at| ITEMS[at]) {
+            None if !complete => return Ok(false),
             None => match edits.count() {
                 0 => return Ok(true),
                 _ => match console.sure("Save your changes?", "", "forget them", true)? {
-                    Some(true) if save(root, &edits, console)? => return Ok(true),
+                    Some(true) if save(root, &now, &edits, console)? => return Ok(true),
                     Some(false) => return Ok(false),
                     _ => {}
                 },
             },
-            Some(Item::Save) => if save(root, &edits, console)? {
+            Some(Item::Save) if !complete => problem = Some("! Choose a Google account and a Drive folder first"),
+            Some(Item::Save) => if save(root, &now, &edits, console)? {
                 return Ok(true);
             },
-            Some(Item::Reset) => if reset(root, &now, console)? {
-                (edits, at) = (Edits::default(), 1);
+            Some(Item::Reset) => if now.folder_id.is_empty() || reset(root, &now, console)? {
+                // The account and the Drive folder have no default.
+                (edits, at) = (Edits { account: edits.account, folder: edits.folder, ..Edits::new(root, &now) }, START);
                 saved.replace(config::saved(root)?);
             },
-            Some(Item::Drive) => {
-                let current = edits.folder.as_ref().map_or(now.folder_id.as_str(), |(id, _)| id);
-                if let Some(folder) = ask_folder(console, console.clear, only(WHICH_FOLDER), drive, early, current)? {
-                    edits.folder = Some(folder).filter(|(id, _)| *id != now.folder_id);
+            Some(item @ (Item::Account | Item::Drive)) => {
+                let mut folder_chosen = false;
+                if item == Item::Account || session.is_none() {
+                    let account = edits.account.clone().unwrap_or(now.account.clone());
+                    // Another account has other folders. Without one so far, the folder may well be one of this account.
+                    let ask = |new: &str| !complete || (!account.is_empty() && !same(new, &account));
+                    let Some((new, folder)) = switch(console, accounts, &account, ask, &mut expired)? else { continue };
+                    edits.account = Some(new.account.clone()).filter(|account| !same(account, &now.account));
+                    if let Some(folder) = folder {
+                        edits.folder = Some(folder).filter(|(id, _)| *id != now.folder_id);
+                        folder_chosen = true;
+                    }
+                    session = Some(new);
+                }
+                if let Some(open) = session.as_ref().filter(|_| item == Item::Drive && !folder_chosen) {
+                    let current = edits.folder.as_ref().map_or(now.folder_id.as_str(), |(id, _)| id);
+                    match ask_folder(console, console.clear, only(WHICH_FOLDER), &*open.drive, &open.early, current) {
+                        Err(Error::Auth(_)) => expired.extend(session.take().map(|s| s.account)),
+                        folder => if let Some(folder) = folder? {
+                            edits.folder = Some(folder).filter(|(id, _)| *id != now.folder_id);
+                        },
+                    }
                 }
             }
             Some(Item::Direction) => if let Some(new) = ask_direction(console, only(WHICH_WAY), direction)? {
@@ -607,23 +799,26 @@ fn change(root: &Path, saved: Config, drive: &dyn Drive, early: &Early, console:
             Some(Item::Keep) => if let Some(new) = ask_keep(console, only(HOW_LONG), edits.keep.unwrap_or(keep_in(&now)))? {
                 edits.keep = differs(new, keep_in(&now));
             },
-            Some(Item::Local | Item::Space) => {}
+            Some(Item::Local | Item::Space | Item::Head) => {}
         }
     }
 }
 
 /// The table as a menu. It follows what arrives from Drive, and what is changed in
 /// the files meanwhile.
-fn settings_menu<'a>(root: &'a Path, saved: &'a RefCell<Config>, edits: &'a Edits, early: &'a Early, at: usize) -> Result<Menu<'a>> {
+fn settings_menu<'a>(root: &'a Path, saved: &'a RefCell<Config>, edits: &'a Edits, early: Option<&'a Early>, at: usize) -> Result<Menu<'a>> {
     let place = move || -> Result<(String, String)> {
         let id = &saved.borrow().folder_id;
+        if id.is_empty() {
+            return Ok(("None".into(), String::new()));
+        }
+        let Some(early) = early else { return Ok(("Unknown".into(), "sign in to see it".into())) };
         if *id == early.id { early.place() } else { Ok((id.clone(), String::new())) }
     };
-    let rows = move |(path, about): &(String, String)| table(root, &saved.borrow(), edits, (path, about));
+    let rows = move |(path, about): &(String, String)| table(root, &saved.borrow(), edits, early.is_some(), (path, about));
     let (mut shown, mut seen, mut looked) = (place()?, stamps(root), Instant::now());
-    let width = NAMES + VALUES + 4;
-    let title = (format!("{:<width$}", "Current settings"), format!("{:<DEFAULTS$}  Choices", "Default"));
-    let mut menu = Menu::new(title, rows(&shown), at);
+    let title = if saved.borrow().folder_id.is_empty() { "Set up this folder" } else { "Current settings" };
+    let mut menu = Menu::new(only(title), rows(&shown), at);
     menu.keys = "Enter change   Esc close";
     menu.news = Some(Box::new(move || {
         let mut new = false;
@@ -650,9 +845,10 @@ fn settings_menu<'a>(root: &'a Path, saved: &'a RefCell<Config>, edits: &'a Edit
 }
 
 /// False if the user would rather not.
-fn save(root: &Path, edits: &Edits, console: &Console) -> Result<bool> {
-    if edits.folder.is_some() {
-        console.warn("This is another Drive folder than before. Your local folder will sync with it.");
+fn save(root: &Path, saved: &Config, edits: &Edits, console: &Console) -> Result<bool> {
+    if edits.folder.is_some() && !saved.folder_id.is_empty() {
+        let what = if edits.account.is_some() { "another Google account and Drive folder" } else { "another Drive folder" };
+        console.warn(&format!("This is {what} than before. Your local folder will sync with it."));
         if console.sure("Save these settings?", "", "go back", true)? != Some(true) {
             return Ok(false);
         }
@@ -660,19 +856,19 @@ fn save(root: &Path, edits: &Edits, console: &Console) -> Result<bool> {
     edits.save(root).map(|()| true)
 }
 
-/// Everything back to the defaults, except the Drive folder, which has none, and the
+/// Everything back to the defaults, except the account and the Drive folder, which have none, and the
 /// rules in .driveignore, which may protect passwords.
 fn reset(root: &Path, old: &Config, console: &Console) -> Result<bool> {
     if direction_in(old) != Direction::Both {
         console.warn("Changes will go both ways again.");
     }
     if old.ignore.iter().any(|rule| !rule.starts_with('!')) {
-        console.warn("ignore in .drive will be removed: what only it skips will be synced.");
+        console.warn("ignore in .drive will be removed: what only it ignores will be synced.");
     }
-    if console.sure("Reset to the defaults?", "all but the Drive folder and .driveignore", "keep them as they are", false)? != Some(true) {
+    if console.sure("Reset to the defaults?", "all but the account, the Drive folder and .driveignore", "keep them as they are", false)? != Some(true) {
         return Ok(false);
     }
-    config::reset(root, &old.folder_id).map(|()| true)
+    config::reset(root, &old.account, &old.folder_id).map(|()| true)
 }
 
 // --- the menu
@@ -685,11 +881,13 @@ struct Row {
     quiet: bool,
     /// It cannot be marked.
     fixed: bool,
+    /// The names of columns, which are underlined.
+    heading: bool,
 }
 
 impl Row {
     fn answer(name: &str, note: &str) -> Row {
-        Row { name: name.len(), text: format!("{name:<NAMES$}{note}").trim_end().into(), quiet: false, fixed: false }
+        Row { name: name.len(), text: format!("{name:<NAMES$}{note}").trim_end().into(), quiet: false, fixed: false, heading: false }
     }
 }
 
@@ -731,7 +929,7 @@ impl<'a> Menu<'a> {
     fn of_folders(title: Title, early: &'a Early, now: &'a str) -> Result<Self> {
         let state = |(text, rest): (&str, &str)| {
             let text = if rest.is_empty() { text.to_string() } else { format!("{text} · {rest}") };
-            vec![Row { name: 0, text, quiet: true, fixed: true }]
+            vec![Row { name: 0, text, quiet: true, fixed: true, heading: false }]
         };
         let here = move || match early.folders()? {
             Some(((_, folders), _)) if folders.is_empty() => Err(Error::fatal("No folders in My Drive. Create one in Drive and try again")),
@@ -805,6 +1003,10 @@ impl<'a> Menu<'a> {
             let (name, rest) = row.text.split_at(row.name.min(row.text.len()));
             lines.push(match i == self.at && !row.fixed {
                 _ if row.text.is_empty() => String::new(),
+                _ if row.heading => {
+                    let text = cut(&format!("    {}", row.text), columns);
+                    text.split(' ').map(|word| paint(color, UNDERLINED, word)).collect::<Vec<_>>().join(" ")
+                }
                 true => two(format!("  ❯ {name}"), rest, (GREEN, if row.quiet { DIM } else { "0" })),
                 false => two(format!("    {name}"), rest, ("0", DIM)),
             });
@@ -826,7 +1028,7 @@ fn folder_rows(folders: &[Meta], current: &str) -> Vec<Row> {
         let id = if same { format!("  (ID …{end})") } else { String::new() };
         let mark = if current == f.id { "  (current)" } else { "" };
         let name = format!("{}/", clean(&f.name));
-        Row { name: name.len(), text: format!("{name}{id}{mark}"), quiet: false, fixed: false }
+        Row { name: name.len(), text: format!("{name}{id}{mark}"), quiet: false, fixed: false, heading: false }
     }).collect()
 }
 
@@ -933,10 +1135,10 @@ mod tests {
         config::save(root, &[("folder_id", Some("x".into()))]).unwrap();
         let ((send, old), (_top, top)) = (soon(), soon());
         let (early, saved, edits) = (Early { id: "x".into(), old, top }, RefCell::new(config::saved(root).unwrap()), Edits::default());
-        let mut menu = settings_menu(root, &saved, &edits, &early, 1).unwrap();
+        let mut menu = settings_menu(root, &saved, &edits, Some(&early), START).unwrap();
         let mut news = menu.news.take().unwrap();
         let mut next = || news().unwrap().map(|(rows, _)| rows.into_iter().map(|r| r.text + "\n").collect::<String>());
-        assert!(menu.rows[1].text.ends_with("Loading…") && next().is_none());
+        assert!(menu.rows[2].text.ends_with("Loading…") && next().is_none());
         send.send(Err(Error::Temporary("x".into()))).unwrap();
         assert!(next().unwrap().contains("No connection     trying again\n"));
         assert!(next().is_none(), "only once");
@@ -947,7 +1149,7 @@ mod tests {
         std::fs::write(root.join(IGNORE_FILE), "a\nb\n").unwrap();
         std::thread::sleep(LOOK);
         let now = next().unwrap();
-        assert!(now.contains("Check every     9 seconds ") && now.contains("Skip files      2 rules "), "{now}");
+        assert!(now.contains("Check every     9 seconds ") && now.contains("Ignore files    2 rules "), "{now}");
         std::fs::write(root.join(FILE), "folder_id = x\nignore = [\n").unwrap();
         std::thread::sleep(LOOK);
         assert!(next().unwrap().contains("Check every     9 seconds "));
@@ -956,20 +1158,21 @@ mod tests {
     #[test]
     fn lines_that_cannot_be_marked_are_skipped() {
         let home = tempfile::tempdir().unwrap();
-        let mut m = Menu::new(only("T"), table(home.path(), &Config::default(), &Edits::default(), ("p", "")), 1);
+        let mut m = Menu::new(only("T"), table(home.path(), &Config::default(), &Edits::default(), true, ("p", "")), 1);
         m.press(Key::Up);
-        assert_eq!(m.chosen(), 1);
+        assert_eq!(m.chosen(), 1, "the local folder cannot be changed");
         for height in (5..30).rev() {
-            for _ in 0..12 { m.press(Key::Down); }
+            for _ in 0..13 { m.press(Key::Down); }
             assert!(ITEMS[m.chosen()] == Item::Reset);
             let lines = m.lines((80, height), false);
             assert!(lines.len() < height && lines.iter().any(|l| l.starts_with("  ❯ Reset")), "{height} {lines:?}");
-            for _ in 0..12 { m.press(Key::Up); }
+            for _ in 0..13 { m.press(Key::Up); }
             let lines = m.lines((80, height), false);
-            assert!(lines.iter().any(|l| l.starts_with("  ❯ Drive folder")), "{height} {lines:?}");
+            assert!(lines.iter().any(|l| l.starts_with("  ❯ Google account")), "{height} {lines:?}");
             assert!(height < 6 || lines.iter().any(|l| l.contains("Local folder")), "{height} {lines:?}");
         }
-        for _ in 0..7 { m.press(Key::Down); }
+        assert!(m.lines((80, 30), true).contains(&format!("{:38}\x1b[2;4mDefault\x1b[0m    \x1b[2;4mChoices\x1b[0m", "")));
+        for _ in 0..8 { m.press(Key::Down); }
         assert!(ITEMS[m.chosen()] == Item::Save, "the empty line is passed over");
         assert!(m.rows[0].text.starts_with("Local folder ") && m.rows[0].text.ends_with("  can't be changed here"));
     }

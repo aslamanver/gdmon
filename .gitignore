@@ -4,6 +4,7 @@
 # Your files, not part of the app
 /GDMon Test 1/
 /GDMon Test 2/
+/GDMon Test 3/
 /archives/
 
 # Shortcut to ~/.gdmon, where the login and sync state are kept
@@ -15,6 +16,8 @@ credentials-*.json
 
 # Logins, in case a copy ends up here
 token.json
+*.enc
+secret.key
 .drive-*token*
 
 # macOS

@@ -1,4 +1,5 @@
 use clap::Parser;
+use gdmon::accounts::{Accounts, Browser};
 use gdmon::auth::{Auth, Client};
 use gdmon::config::{self, Config, Deletions, Direction};
 use gdmon::drive::{path_of, Drive, HttpDrive};
@@ -8,26 +9,25 @@ use gdmon::progress::{About, Progress, LABEL};
 use gdmon::reload::Settings;
 use gdmon::remote::Remote;
 use gdmon::setup;
-use gdmon::state::{identity, State};
+use gdmon::state::{identity, State, Target, STATE};
 use gdmon::sync::{persist, run_once, watch, Choice, Options, Sync};
+use gdmon::system;
 use gdmon::terminal;
+use gdmon::paths::is_inside;
 use gdmon::watch::{LocalChanges, Poll, Watcher};
 use std::cell::Cell;
-use std::fs::{DirBuilder, File};
+use std::fs::File;
 use std::io::{IsTerminal, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::CommandExt;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const FILES: &str = "\
 Config files (in the synced folder):
-  .drive        Settings: folder_id (required), direction, deletions, parallel,
+  .drive        Settings: account and folder_id (required), direction, deletions, parallel,
                 interval, recovery_days, ignore. Command-line options override them
   .driveignore  Files and folders that should not be synced, one per line (optional)
 Both files stay on this computer and are never synced.
@@ -44,12 +44,16 @@ Which way to sync (--direction, or direction in .drive):
   Example, a backup that never changes the files here:
     gdmon --apply --direction upload --deletions always
 
+Google accounts:
+  Each folder syncs with one account, which you choose with --setup. Folders with
+  different accounts can be synced at the same time, each in its own terminal.
+
 What is not synced:
   All three lists count: --ignore, ignore in .drive, and .driveignore.
   If they disagree, --ignore wins, then .drive, then .driveignore.
     node_modules   every file or folder with this name
     *.log          everything that ends with .log
-    !keep.log      sync it, although another line says to skip it";
+    !keep.log      sync it, although another line says to ignore it";
 
 /// GDMon (Google Drive Monitor) syncs a local folder with Google Drive: both ways, upload only or download only. Shows a preview unless you add --apply.
 #[derive(Parser)]
@@ -92,10 +96,12 @@ struct Args {
     /// Days to keep deleted or replaced files, 0 = forever [default: 3]
     #[arg(long, value_name = "DAYS")]
     recovery_days: Option<u32>,
-    /// Sign in to Google again
-    #[arg(long)]
-    reauth: bool,
+    /// Choose a Google account to sign out on this computer
+    #[arg(long, conflicts_with_all = ["apply", "once", "resolve", "setup"])]
+    sign_out: bool,
 }
+
+const BUSY: &str = "This folder is already being synced by another GDMon";
 
 /// How a run ended.
 enum End {
@@ -106,10 +112,9 @@ enum End {
 }
 
 impl Args {
-    /// The same options for starting again. Conflicts were settled and the sign-in
-    /// was renewed only for the first time.
+    /// The same options for starting again. Conflicts were settled only for the first time.
     fn again(&self) -> Vec<OsString> {
-        let Args { local_folder, setup: _, apply, direction, deletions, verbose, once, interval, parallel, ignore, resolve: _, recovery_days, reauth: _ } = self;
+        let Args { local_folder, setup: _, apply, direction, deletions, verbose, once, interval, parallel, ignore, resolve: _, recovery_days, sign_out: _ } = self;
         let mut again: Vec<OsString> = Vec::new();
         for (name, on) in [("--apply", apply), ("--verbose", verbose), ("--once", once)] {
             again.extend(on.then(|| name.into()));
@@ -158,57 +163,125 @@ fn ask_deletions(_: usize, _: usize) -> bool {
     read.is_ok() && check_stop().is_ok() && answer.trim().eq_ignore_ascii_case("delete")
 }
 
-/// Each transfer needs a connection and a file, and macOS allows only 256 of
-/// both together unless a program asks for more.
-fn allow_open_files(wanted: libc::rlim_t) {
-    unsafe {
-        let mut limit: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < wanted {
-            limit.rlim_cur = wanted.min(limit.rlim_max);
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-        }
+fn no_folder(account: &str) -> String {
+    format!("Drive folder not found, or {account} cannot open it.\n\
+             Run gdmon --setup to choose another folder or Google account.")
+}
+
+/// Can we ask with the arrow keys?
+fn can_ask() -> bool {
+    terminal::can_draw() && terminal::is_ours()
+}
+
+/// The accounts, with a browser that waits until it is `cancelled`.
+fn with_accounts<T>(client: &Client, how: &str, cancelled: &dyn Fn() -> Result<bool>, work: impl FnOnce(&Accounts) -> Result<T>) -> Result<T> {
+    work(&Accounts { home: config::home(), client, google: &Browser { client, how, cancelled } })
+}
+
+const CTRL_C: &str = "Press Ctrl+C to cancel.";
+
+fn wait_for_browser() -> Result<bool> {
+    sleep(Duration::from_millis(100)).map(|()| false)
+}
+
+/// Take over the login of an earlier version, if there is one.
+fn take_over(accounts: &Accounts, attempts: Option<u32>) -> Result<()> {
+    if !persist(attempts, &sleep, || accounts.take_over())? {
+        println!("Your Google sign-in has expired. Please sign in again.");
+    }
+    Ok(())
+}
+
+/// The accounts for the questions of setup.
+struct Choices<'a> {
+    accounts: &'a Accounts<'a>,
+    /// The Drive folder from before, to ask for in time.
+    folder: String,
+}
+
+impl setup::Accounts for Choices<'_> {
+    fn list(&self) -> Result<Vec<String>> {
+        self.accounts.list()
+    }
+
+    fn saved(&self, email: &str) -> Result<Option<setup::Session>> {
+        Ok(self.accounts.saved(email)?.map(|auth| self.session(auth)))
+    }
+
+    fn sign_in(&self, email: Option<&str>) -> Result<setup::Opened> {
+        Ok(match self.accounts.sign_in(email) {
+            Ok(Some(auth)) => setup::Opened::Yes(self.session(auth)),
+            Ok(None) => setup::Opened::No(String::new()),
+            Err(Error::Temporary(_)) => setup::Opened::No("No connection. Try again.".into()),
+            Err(Error::Stopped) => return Err(Error::Stopped),
+            Err(e) => setup::Opened::No(e.to_string()),
+        })
     }
 }
 
-fn no_folder(account: &str) -> String {
-    format!("Drive folder not found, or {account} cannot open it.\n\
-             Run gdmon --setup to choose a folder, or gdmon --setup --reauth to use another Google account.")
+impl Choices<'_> {
+    fn session(&self, auth: Auth) -> setup::Session {
+        let account = auth.user().1;
+        let drive: Arc<dyn Drive> = Arc::new(HttpDrive::new(auth));
+        let early = setup::Early::start(&drive, &self.folder);
+        setup::Session { account, drive, early }
+    }
 }
 
 /// Ask for the settings, with the arrow keys.
-fn set_up(root: &Path, reauth: bool, color: bool) -> Result<bool> {
-    if !terminal::can_draw() || !terminal::is_ours() {
+fn set_up(root: &Path, color: bool) -> Result<bool> {
+    if !can_ask() {
         return Err(Error::fatal("--setup needs a terminal, to choose with the arrow keys"));
     }
-    config::saved(root)?; // complain about the file before signing in
-    let (client, token) = (Client::load(&config::credentials())?, config::token());
-    let mut renew = reauth;
-    // Show the settings at once. Whether the login is still good turns out later.
-    if let Some(auth) = if reauth { None } else { Auth::saved(&client, &token)? } {
-        match ask_settings(root, auth, color) {
-            Err(Error::Auth(_)) => {
-                println!("Your Google sign-in has expired. Please sign in again.");
-                renew = true;
-            }
-            done => return done,
+    let folder = config::saved(root)?.folder_id; // complain about the file before signing in
+    let client = Client::load(&config::credentials())?;
+    with_accounts(&client, "Press Esc to cancel.", &esc_pressed, |accounts| {
+        take_over(accounts, Some(5))?;
+        let choices = Choices { accounts, folder };
+        in_window(color, |console| setup::run(root, &choices, console))
+    })
+}
+
+/// Have an account chosen for a folder that has none yet. None if the user would rather not.
+fn choose_account(accounts: &Accounts, folder: &str, color: bool) -> Result<Option<String>> {
+    let choices = Choices { accounts, folder: folder.into() };
+    let chosen = in_window(color, |console| setup::ask_first_account(console, &choices))?;
+    Ok(chosen.map(|session| session.account))
+}
+
+/// Have an account chosen, and remove its login.
+fn sign_out(color: bool) -> Result<bool> {
+    if !can_ask() {
+        return Err(Error::fatal("--sign-out needs a terminal, to choose with the arrow keys"));
+    }
+    let client = Client::load(&config::credentials())?;
+    with_accounts(&client, CTRL_C, &wait_for_browser, |accounts| {
+        take_over(accounts, Some(1))?;
+        let emails = accounts.list()?;
+        if emails.is_empty() {
+            println!("No Google account is signed in.");
+            return Ok(true);
         }
-    }
-    let auth = persist(Some(5), &sleep, || Auth::login(&client, &token, renew))?;
-    ask_settings(root, auth, color)
+        let Some(email) = in_window(color, |console| setup::ask_sign_out(console, &emails))? else {
+            println!("Nothing was changed.");
+            return Ok(false);
+        };
+        accounts.sign_out(&email)?;
+        println!("{email} is signed out on this computer.\n\
+                  Your files and settings stay as they are. Folders that use this account stop syncing.\n\
+                  To use it again, run gdmon --setup in one of them.");
+        Ok(true)
+    })
 }
 
-/// Open a file in the usual text editor, which has a window of its own.
-fn open_in_editor(path: &Path) -> bool {
-    let mut command = if cfg!(target_os = "macos") { Command::new("open") } else { Command::new("xdg-open") };
-    if cfg!(target_os = "macos") {
-        command.arg("-t");
-    }
-    command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+/// Was Esc pressed? Waits a moment for it. The keyboard is quiet at that time.
+fn esc_pressed() -> Result<bool> {
+    check_stop()?;
+    Ok(terminal::typed()?.is_none_or(|typed| setup::keys(&typed).contains(&setup::Key::Cancel)))
 }
 
-fn ask_settings(root: &Path, auth: Auth, color: bool) -> Result<bool> {
-    let drive: Arc<dyn Drive> = Arc::new(HttpDrive::new(auth));
-    let early = setup::Early::start(&drive, &config::saved(root)?.folder_id);
+/// Ask something with the arrow keys.
+fn in_window<T>(color: bool, ask: impl FnOnce(&setup::Console) -> Result<T>) -> Result<T> {
     // In a window of its own, so that the questions do not stay in the terminal.
     terminal::window(true);
     terminal::quiet(true);
@@ -218,7 +291,7 @@ fn ask_settings(root: &Path, auth: Auth, color: bool) -> Result<bool> {
         used.set(1);
     };
     clear();
-    let done = setup::run(root, &*drive, &early, &setup::Console {
+    let done = ask(&setup::Console {
         say: &|text| {
             terminal::write(&format!("{text}\n"));
             used.set(used.get() + 1 + text.matches('\n').count());
@@ -235,7 +308,7 @@ fn ask_settings(root: &Path, auth: Auth, color: bool) -> Result<bool> {
             };
             setup::choose(menu, color, &room, &terminal::write, &mut || Ok(terminal::typed()?))
         },
-        edit: &open_in_editor,
+        edit: &system::open_in_editor,
         color,
     });
     terminal::quiet(false);
@@ -246,8 +319,22 @@ fn ask_settings(root: &Path, auth: Auth, color: bool) -> Result<bool> {
     done
 }
 
+/// The login for this folder: the saved one, or a new one if it is no longer good.
+fn sign_in(accounts: &Accounts, account: &str, again: bool, attempts: Option<u32>) -> Result<Auth> {
+    if again {
+        let auth = persist(attempts, &sleep, || accounts.sign_in(Some(account)))?;
+        return auth.ok_or(Error::Stopped);
+    }
+    accounts.saved(account)?.ok_or_else(|| Error::fatal(format!(
+        "This folder uses {account}, which is signed out.\nRun gdmon --setup to sign in again or choose another account.")))
+}
+
 fn start(args: Args) -> Result<End> {
     let usage = |text: &str| Err(Error::fatal(text));
+    let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    if args.sign_out {
+        return sign_out(color).map(End::Done);
+    }
     if !args.local_folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return usage("the local folder must exist and must not be a symlink");
     }
@@ -263,11 +350,10 @@ fn start(args: Args) -> Result<End> {
 
     let root = args.local_folder.canonicalize()?;
     let root_text = root.to_str().ok_or_else(|| Error::fatal("the local folder path is not valid text"))?;
-    let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     if args.setup {
-        return set_up(&root, args.reauth, color).map(End::Done);
+        return set_up(&root, color).map(End::Done);
     }
-    let (settings, watched) = Settings::load(&root)?;
+    let (settings, mut watched) = Settings::load(&root)?;
     let (deletions, recovery_days) = (args.copies_deletions(&settings), args.keeps_days(&settings));
     let direction = args.goes(&settings);
     let interval = args.interval.or(settings.interval).unwrap_or(5.0);
@@ -275,46 +361,77 @@ fn start(args: Args) -> Result<End> {
     if !(1.0..=86400.0).contains(&interval) {
         return usage("--interval must be between 1 and 86400 seconds");
     }
-    let (credentials, token, base) = (config::credentials(), config::token(), config::state());
-    for file in [&credentials, &token] {
-        if file.starts_with(&root) || file.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(&root)) {
+    let (credentials, base) = (config::credentials(), config::state());
+    for file in [&credentials, &config::home().join("accounts")] {
+        if is_inside(file, &root) {
             return usage("sign-in files must be kept outside the synced folder, or they could be uploaded");
         }
     }
-    allow_open_files(100 + 3 * libc::rlim_t::from(parallel));
+    system::allow_open_files(100 + 3 * u32::from(parallel));
     let attempts = (args.once || !args.apply).then_some(5);
     let client = Client::load(&credentials)?;
     if args.verbose {
         println!("Using {}.", client.source);
     }
-    let auth = persist(attempts, &sleep, || Auth::login(&client, &token, args.reauth))?;
-    let mut drive = HttpDrive::new(auth);
-    let (user, email) = persist(attempts, &sleep, || drive.user())?;
-    // Look the ID up, because "root" is an alias that never appears as a parent.
-    let folder = persist(attempts, &sleep, || drive.get(&settings.folder_id))?
-        .filter(|f| f.is_folder() && !f.trashed)
-        .ok_or_else(|| Error::fatal(no_folder(&email)))?;
+    let (mut drive, folder) = with_accounts(&client, CTRL_C, &wait_for_browser, |accounts| {
+        take_over(accounts, attempts)?;
+        let (mut account, mut again) = (settings.account.clone(), false);
+        if account.is_empty() {
+            if !can_ask() {
+                return Err(Error::fatal("No Google account is chosen for this folder yet.\nRun gdmon --setup to choose one."));
+            }
+            account = choose_account(accounts, &settings.folder_id, color)?.ok_or(Error::Stopped)?;
+        }
+        loop {
+            let drive = HttpDrive::new(sign_in(accounts, &account, again, attempts)?);
+            // Look the ID up, because "root" is an alias that never appears as a parent.
+            match persist(attempts, &sleep, || drive.get(&settings.folder_id)) {
+                Err(Error::Auth(why)) if can_ask() && !again => {
+                    println!("{why}. Please sign in again.");
+                    again = true;
+                }
+                folder => {
+                    let folder = folder?.filter(|f| f.is_folder() && !f.trashed);
+                    return Ok((drive, folder.ok_or_else(|| Error::fatal(no_folder(&account)))?));
+                }
+            }
+        }
+    })?;
+    let (user, email) = drive.account();
+    if settings.account.is_empty() {
+        // Only now is it certain that it can be used for this folder.
+        config::save(&root, &[("account", Some(email.clone()))])?;
+        watched = Settings::load(&root)?.1;
+    }
 
-    let state_dir = base.join(identity(root_text, &folder.id, &user));
-    if state_dir.starts_with(&root) || base.canonicalize().is_ok_and(|b| b.starts_with(&root)) {
+    let identity_now = identity(root_text, &folder.id, &user);
+    let state_dir = base.join(&identity_now);
+    let mark = identity(root_text, "", "");
+    let target = Target::new(base.join(format!("{mark}.target")));
+    let anew = target.is_new(&identity_now);
+    if is_inside(&state_dir, &root) {
         return usage("the state folder cannot be inside the synced folder");
     }
 
-    let mut _lock = None; // held until the program ends
+    let mut _locks = None; // held until the program ends
     if args.apply {
-        DirBuilder::new().recursive(true).mode(0o700).create(&state_dir)?;
+        system::private_folder(&state_dir)?;
         if args.verbose {
             println!("State and recovery copies: {}", state_dir.display());
         }
-        let file = File::options().append(true).create(true).open(state_dir.join("lock"))?;
+        let file = File::options().write(true).create(true).truncate(false).open(state_dir.join("lock"))?;
         // Only protects against programs using the same state folder.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return usage("This folder is already being synced by another GDMon");
+        if file.try_lock().is_err() {
+            return usage(BUSY);
         }
-        _lock = Some(file);
-        let log = config::limits_log();
-        let _ = std::fs::remove_file(&log); // from the last run
-        drive.log = Some(log);
+        // The one above is only for this account and Drive folder.
+        let Some(only) = target.begin(&identity_now, &state_dir)? else { return usage(BUSY) };
+        _locks = Some((file, only));
+        let (logs, name) = (config::logs(), format!("{mark}.log"));
+        let _ = std::fs::remove_file(config::home().join("google-limits.log")); // from before each folder had its own
+        let _ = std::fs::remove_file(logs.join(&name)); // from the last run
+        system::private_folder(&logs)?;
+        drive.log = Some((logs.join(name), format!("Local folder: {}\nGoogle account: {email}\n", system::plain(root_text))));
     }
 
     let drive = Arc::new(drive);
@@ -337,7 +454,11 @@ fn start(args: Args) -> Result<End> {
         println!("Preview only, no changes made. Use --apply to sync.");
     }
 
-    let state = State::open(&state_dir.join("state.sqlite3"), args.apply)?;
+    if anew {
+        println!("The Google account or Drive folder is another one than last time, so this starts like a first sync.\n");
+    }
+    // A preview must not remove the old state, only leave it out.
+    let state = State::open(&state_dir.join(if anew && !args.apply { "none" } else { STATE }), args.apply)?;
     let settle = Duration::from_secs(if args.apply { 1 } else { 0 });
     let every = Duration::from_secs_f64(interval);
     // Start watching before the first scan, so that no change falls in between.
@@ -375,7 +496,7 @@ fn start(args: Args) -> Result<End> {
     }
     sync.remote.remember(cache, args.apply);
     // For every Drive folder, because the rules belong to the local one.
-    sync.rules_mark = Some(base.join(format!("{}.rules", identity(root_text, "", ""))));
+    sync.rules_mark = Some(base.join(format!("{mark}.rules")));
     // Nothing asks before many deletions at the moment.
     sync.yes = deletions == Deletions::Always;
     sync.name_symlinks = args.verbose;
@@ -406,7 +527,7 @@ fn start(args: Args) -> Result<End> {
     Ok(match result? {
         Ok(well) => End::Done(well),
         Err(news) => {
-            println!("{}", sync.progress.as_ref().map_or(news.clone(), |p| p.timed(&news)));
+            sync.out_timed(&news);
             End::Reload
         }
     })
@@ -427,7 +548,9 @@ fn main() -> ExitCode {
         End::Done(well) => Ok(well),
         End::Reload => {
             check_stop()?;
-            let error = Command::new(std::env::current_exe()?).args(again).exec();
+            let mut command = Command::new(std::env::current_exe()?);
+            command.args(again);
+            let error = system::replace_with(command);
             Err(Error::fatal(format!("cannot start again: {error}")))
         }
     });
@@ -461,7 +584,7 @@ mod tests {
     fn starts_again_with_the_same_options() {
         for (options, expected) in [
             ("--apply", "--apply -- ."),
-            ("--apply --resolve a local --reauth /x/y", "--apply -- /x/y"),
+            ("--apply --resolve a local /x/y", "--apply -- /x/y"),
             ("--verbose --apply --direction upload --deletions always --interval 2.5 --parallel 9 --recovery-days 0 --ignore=-a --ignore *.b dir",
              "--apply --verbose --direction=upload --deletions=always --interval=2.5 --parallel=9 --recovery-days=0 --ignore=-a --ignore=*.b -- dir"),
         ] {
@@ -480,8 +603,9 @@ mod tests {
     fn a_missing_folder_leads_to_setup() {
         let text = no_folder("me@x.com");
         assert!(text.contains("me@x.com cannot open it") && text.contains("Run gdmon --setup to choose"));
-        for command in ["--setup", "--setup --reauth"] {
-            assert!(typed(command).setup, "it can be typed like that");
+        assert!(typed("--setup").setup && typed("--sign-out").sign_out);
+        for wrong in ["--sign-out --apply", "--sign-out --setup"] {
+            assert!(Args::try_parse_from(std::iter::once("gdmon").chain(wrong.split(' '))).is_err());
         }
     }
 

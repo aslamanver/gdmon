@@ -1,10 +1,10 @@
 //! Notices changes to the .drive file while the sync is running.
 
+use crate::accounts::same;
 use crate::config::{Config, FILE};
 use crate::drive::{path_of, Drive};
 use crate::error::Error;
 use crate::progress::clean;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +18,8 @@ pub enum Reload {
     Warn(String),
     /// Start again, and say so.
     Now(String),
+    /// End, and say why.
+    Stop(String),
 }
 
 /// Which version of a file this is: ID, size and time.
@@ -60,6 +62,10 @@ impl Settings {
                 return warning(&mistake);
             }
         };
+        if !same(&new.account, &self.current.account) {
+            // Never go on by ourselves with files of someone else.
+            return Reload::Stop(format!("{FILE} has another Google account now.\nStart gdmon again to sync with it."));
+        }
         let mut text = format!("{FILE} changed, reloading…");
         if new.folder_id != self.current.folder_id {
             let folder = match drive.get(&new.folder_id) {
@@ -74,7 +80,7 @@ impl Settings {
             text = format!("Drive folder changed to {}, reloading…", clean(&path_of(drive, &folder)));
         }
         self.seen = version;
-        if new == self.current { Reload::No } else { Reload::Now(text) }
+        if (Config { account: self.current.account.clone(), ..new }) == self.current { Reload::No } else { Reload::Now(text) }
     }
 }
 
@@ -83,6 +89,7 @@ fn warning(mistake: &str) -> Reload {
 }
 
 fn version(root: &Path) -> (Version, Option<SystemTime>) {
-    let meta = std::fs::metadata(root.join(FILE)).ok();
-    (meta.as_ref().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec())), meta.and_then(|m| m.modified().ok()))
+    let path = root.join(FILE).canonicalize().unwrap_or_default(); // it may be a link to another place
+    let meta = std::fs::metadata(&path).ok();
+    (meta.as_ref().and_then(|m| crate::system::stamp(&path, m).ok()).map(|s| (s.1, s.2, s.3, s.4)), meta.and_then(|m| m.modified().ok()))
 }

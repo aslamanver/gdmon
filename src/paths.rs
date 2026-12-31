@@ -1,6 +1,7 @@
 //! Paths, entries and ignore patterns.
 
 use crate::error::{Error, Result};
+use crate::system::has_ended;
 use std::collections::BTreeMap;
 use std::path::Path;
 use tempfile::NamedTempFile;
@@ -20,11 +21,15 @@ pub fn temp_name(name: &str) -> Option<bool> {
     let (id, random) = name.strip_prefix(TEMP_PREFIX)?.split_once('-')?;
     let ours = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
         && random.len() == 6 && random.bytes().all(|b| b.is_ascii_alphanumeric());
-    let id = id.parse::<libc::pid_t>().ok().filter(|id| ours && *id > 0)?;
-    // Signal 0 only asks whether there is such a program.
-    Some(unsafe { libc::kill(id, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+    let id = id.parse::<u32>().ok().filter(|id| ours && (1..=i32::MAX as u32).contains(id))?;
+    Some(has_ended(id))
 }
 pub const IGNORE_FILE: &str = ".driveignore";
+
+/// Whether this file or folder, which may not exist yet, is or would be in that folder.
+pub fn is_inside(path: &Path, folder: &Path) -> bool {
+    path.starts_with(folder) || path.ancestors().find_map(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(folder))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -240,12 +245,22 @@ pub fn all_patterns(rules: &str, extra: &[String]) -> Vec<String> {
     }).collect()
 }
 
+/// Random bytes, good enough for keys.
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut buffer = [0u8; N];
+    fill(&mut buffer)?;
+    Ok(buffer)
+}
+
 /// Random hexadecimal text.
 pub fn random_hex(bytes: usize) -> Result<String> {
-    use std::io::Read;
     let mut buffer = vec![0u8; bytes];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buffer)?;
+    fill(&mut buffer)?;
     Ok(hex(&buffer))
+}
+
+fn fill(buffer: &mut [u8]) -> Result<()> {
+    getrandom::fill(buffer).map_err(|e| Error::fatal(format!("no random data: {e}")))
 }
 
 pub fn hex(bytes: &[u8]) -> String {

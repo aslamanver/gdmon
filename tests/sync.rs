@@ -14,12 +14,28 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Windows has two kinds of links; it only allows them to administrators and in developer mode.
+#[cfg(windows)]
+fn symlink(to: impl AsRef<Path>, link: PathBuf) -> std::io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    if link.parent().unwrap().join(&to).is_dir() { symlink_dir(to, link) } else { symlink_file(to, link) }
+}
+
+/// Let nobody read this file for as long as the result is kept.
+fn close(path: &Path) -> impl Sized {
+    #[cfg(unix)]
+    return fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+    #[cfg(windows)]
+    return std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 0).open(path).unwrap();
+}
 
 type Tree = BTreeMap<String, Option<String>>;
 type Hook = Box<dyn Fn() -> Result<()>>;
@@ -59,6 +75,8 @@ struct Fake {
     peak: AtomicUsize,
     /// How many uploads at once are of use; 0 stands for any number.
     useful: AtomicUsize,
+    /// The same in bytes.
+    room: AtomicU64,
 }
 
 impl Fake {
@@ -221,6 +239,9 @@ impl Shared {
 impl Drive for Shared {
     fn useful(&self) -> usize {
         match self.fake.useful.load(SeqCst) { 0 => usize::MAX, n => n }
+    }
+    fn room(&self) -> u64 {
+        match self.fake.room.load(SeqCst) { 0 => u64::MAX, n => n }
     }
     fn children(&self, folder: &str, name: Option<&str>) -> Result<Vec<Meta>> {
         if name.is_none() {
@@ -539,6 +560,21 @@ fn preview_of_moves_and_deletes_changes_nothing() {
     assert_eq!(before, (t.files(), t.drive.tree(), t.sync.state.entries.clone()));
 }
 
+#[test]
+fn a_read_only_file_is_replaced_and_stays_so() {
+    let mut t = Test::new(PLAIN);
+    let path = t.write("a", "1");
+    t.cycle();
+    let mut closed = fs::metadata(&path).unwrap().permissions();
+    closed.set_readonly(true);
+    fs::set_permissions(&path, closed).unwrap();
+    t.drive.write(&t.drive.find("a"), "2");
+    t.cycle();
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    t.assert_synced();
+}
+
+#[cfg(unix)]
 #[test]
 fn permissions() {
     let mut t = Test::new(PLAIN);
@@ -1129,7 +1165,7 @@ fn awkward_items_do_not_block_others() {
     }
     let sheet = t.drive.folder("Sheet");
     t.drive.change(&sheet, |m| m.mime = "application/vnd.google-apps.spreadsheet".into());
-    symlink("/etc/hosts", t.path("link")).unwrap(); t.write("up", "up");
+    symlink(std::env::current_exe().unwrap(), t.path("link")).unwrap(); t.write("up", "up");
     contains!(t.cycle(), "dup", "Invoice 1/2", "Sheet", "link");
     assert!(t.path("ok").exists() && t.drive.tree().contains_key("up"));
 }
@@ -1346,6 +1382,43 @@ fn no_more_uploads_at_once_than_are_useful() {
 }
 
 #[test]
+fn fewer_bigger_files_at_once_on_a_slow_line() {
+    // Room in bytes, and the most at once of 40 files with 200 KB.
+    for (room, most) in [(1, 8), (4_000_000, 20), (0, 40)] {
+        let mut t = Test::new(Setup { parallel: 200, ..PLAIN });
+        for i in 10..50 {
+            t.write(&format!("{i}.jpg"), &format!("{i}").repeat(100_000));
+        }
+        t.drive.delay.store(100, SeqCst);
+        t.drive.room.store(room, SeqCst);
+        t.cycle();
+        let peak = t.drive.peak.load(SeqCst);
+        assert!(peak <= most && peak > most * 3 / 4, "{peak} instead of {most}");
+        let order: Vec<String> = sent(&t, 0).into_iter().filter(|p| p.ends_with("jpg")).collect();
+        assert!(order[..most].iter().all(|p| p.as_str() < format!("{}", 10 + 2 * most).as_str()), "in order: {order:?}");
+        t.assert_synced();
+    }
+    // Small files do not wait for the bigger ones, nor count as such.
+    let mut t = Test::new(Setup { parallel: 200, ..PLAIN });
+    for i in 0..20 {
+        t.write(&format!("a{i}/big.jpg"), &"x".repeat(200_000 + i));
+        t.write(&format!("b{i}/small.txt"), &format!("{i}"));
+    }
+    t.cycle();
+    for i in 0..20 {
+        t.write(&format!("a{i}/big.jpg"), &"y".repeat(200_000 + i));
+        t.write(&format!("b{i}/small.txt"), &format!("changed {i}"));
+    }
+    t.drive.delay.store(200, SeqCst);
+    t.drive.room.store(1, SeqCst);
+    t.drive.peak.store(0, SeqCst);
+    t.cycle();
+    let peak = t.drive.peak.load(SeqCst);
+    assert!((22..=28).contains(&peak), "20 small and 8 bigger ones: {peak}");
+    t.assert_synced();
+}
+
+#[test]
 fn outage_during_parallel_transfers_records_what_finished() {
     let mut t = many(4);
     t.drive.lose_reply(3, true);
@@ -1467,7 +1540,7 @@ fn a_full_window_closes_before_anything_is_printed() {
     for i in 0..150 {
         t.write(&format!("new/{i}.txt"), "x");
     }
-    std::os::unix::fs::symlink("0.txt", t.path("new/link")).unwrap();
+    symlink("0.txt", t.path("new/link")).unwrap();
     t.sync.slice = Duration::ZERO; // several rounds, one window
     while { t.cycle(); t.sync.more } {}
     // Interrupted in the middle: back to normal as well.
@@ -1632,6 +1705,38 @@ fn only_a_few_large_files_at_once() {
     t.drive.delay.store(30, SeqCst);
     t.cycle();
     assert_eq!(t.drive.peak.load(SeqCst), 8);
+    t.assert_synced();
+}
+
+#[test]
+fn more_downloads_at_once_only_while_they_are_quick() {
+    let mut t = Test::new(Setup { parallel: 40, ..PLAIN });
+    for i in 0..150 {
+        t.drive.file(&format!("small{i:03}"), &format!("{i}"));
+    }
+    t.drive.delay.store(100, SeqCst); // enough for slow computers
+    t.cycle();
+    let peak = t.drive.peak.load(SeqCst);
+    assert!((30..=40).contains(&peak), "{peak}");
+    t.assert_synced();
+    // Only a few large ones, and small ones do not wait for them.
+    let mut t = Test::new(Setup { parallel: 40, ..PLAIN });
+    for i in 0..12 {
+        t.drive.file(&format!("a{i}"), &"x".repeat((5 << 20) + 1 + i));
+    }
+    t.drive.delay.store(200, SeqCst);
+    t.cycle();
+    assert_eq!(t.drive.peak.load(SeqCst), 8);
+    t.assert_synced();
+    for i in 0..12 {
+        t.drive.write(&t.drive.find(&format!("a{i}")), &"y".repeat((5 << 20) + 1 + i));
+    }
+    for i in 0..5 {
+        t.drive.file(&format!("b{i}"), "small");
+    }
+    t.drive.peak.store(0, SeqCst);
+    t.cycle();
+    assert_eq!(t.drive.peak.load(SeqCst), 13);
     t.assert_synced();
 }
 
@@ -2594,11 +2699,13 @@ fn an_endless_change_feed_holds_up_nothing() {
 
 #[test]
 fn unfinished_downloads_of_a_killed_program_are_removed() {
-    let mut ended = std::process::Command::new("true").spawn().unwrap();
+    let mut ended = std::process::Command::new(if cfg!(windows) { "hostname" } else { "true" })
+        .stdout(std::process::Stdio::null()).spawn().unwrap();
     let old = ended.id();
     ended.wait().unwrap();
+    drop(ended); // Windows remembers it for as long as someone holds it
     let left = [format!(".gdmon-{old}-aB3xYz"), format!("dir/.gdmon-{old}-000000")];
-    let keep = [format!(".gdmon-{}-aB3xYz", std::process::id()), ".gdmon-1-aB3xYz".into(), // both are running
+    let keep = [format!(".gdmon-{}-aB3xYz", std::process::id()), if cfg!(windows) { ".gdmon-4-aB3xYz" } else { ".gdmon-1-aB3xYz" }.into(), // both are running
                 ".gdmon-notes".into(), format!(".gdmon-{old}-my notes"), format!(".gdmon-{old}-aB3xYz.txt"), format!("gdmon-{old}-aB3xYz")];
     let folder = format!("dir/.gdmon-{old}-folder");
     for apply in [false, true] {
@@ -2661,7 +2768,7 @@ fn says_that_drive_is_read_again() {
     for news in [true, false] {
         let (mut t, shown, line) = watching(PLAIN);
         t.cycles(3);
-        assert!(shown.borrow().contains("Watching for changes"), "{}", shown.borrow());
+        assert!(shown.borrow().contains("✓ In sync"), "{}", shown.borrow());
         read_in_background(&mut t);
         if news { t.drive.file("theirs", "1"); }
         t.drive.list_delay.store(800, SeqCst); // two levels of folders at least
@@ -2670,9 +2777,11 @@ fn says_that_drive_is_read_again() {
         let outcome = watch(&mut t.sync, &mut changes, Duration::from_secs(3600), &|_| Ok(()));
         assert!(matches!(outcome, Err(Error::Stopped)));
         t.read_on();
-        assert!(line.borrow().contains("Reading the Drive folder again…"), "{}", line.borrow());
+        assert!(line.borrow().contains("● Reading the Drive folder again… · 26 files, 5 folders in sync · "), "{}", line.borrow());
+        assert!(line.borrow().contains(&format!("● Monitoring · {} files, 5 folders in sync · ", 26 + usize::from(news))), "{}", line.borrow());
+        t.sync.end();
         assert_eq!(t.path("theirs").exists(), news, "used at once, not after the interval");
-        assert!(line.borrow().ends_with("\x1b[1A\x1b[J"), "and the line is gone: {:?}", line.borrow());
+        assert!(line.borrow().ends_with("\x1b[2A\x1b[J"), "and the line is gone: {:?}", line.borrow());
     }
 }
 
@@ -2702,7 +2811,7 @@ fn problems_are_listed_after_the_summary() {
     let text = shown.borrow().clone();
     let text = &text[text.find("[✓").expect("a summary")..];
     assert!(text.starts_with("[✓ 30 files uploaded in "), "{text}");
-    assert!(text.contains(")][! 1 file could not be uploaded:\n    Secret.txt: ") && text.ends_with("][\nWatching for changes… (Ctrl+C to stop)\n]"), "{text}");
+    assert!(text.contains(")][! 1 file could not be uploaded:\n    Secret.txt: ") && text.matches('[').count() == 2, "{text}");
     // Nothing new, nothing to say.
     shown.borrow_mut().clear();
     t.cycle();
@@ -2763,7 +2872,7 @@ fn deletions_are_told_in_order() {
     std::thread::sleep(Duration::from_millis(1100));
     t.sync.cycle().unwrap();
     let text = shown.borrow().clone();
-    let parts = ["[✓ Moved to Drive trash: d/ (28 items)]", "[✓ In sync: 2 files, 1 folder]", "[  1 symlink skipped", "[\nWatching for changes…"];
+    let parts = ["[✓ Moved to Drive trash: d/ (28 items)]", "[✓ In sync: 2 files, 1 folder]", "[  1 symlink skipped"];
     let places: Vec<Option<usize>> = parts.iter().map(|p| text.find(p)).collect();
     assert!(places.iter().all(Option::is_some) && places.is_sorted(), "{text}");
     // While watching: a line for what happened, and no more.
@@ -2781,6 +2890,96 @@ fn deletions_are_told_in_order() {
     symlink("d-x", t.path("other")).unwrap();
     let text = then(&mut t);
     assert!(text.ends_with("  1 new symlink skipped, Google Drive can't store it]") && text.matches('[').count() == 1, "{text}");
+}
+
+/// While nothing happens, each step may change something and says whether that was noticed.
+struct Steps(Vec<Box<dyn FnMut() -> bool>>);
+impl LocalChanges for Steps {
+    fn wait(&mut self, _: Instant, _: &[String]) -> Result<bool> {
+        if self.0.is_empty() { Err(Error::Stopped) } else { Ok(self.0.remove(0)()) }
+    }
+}
+
+#[test]
+fn the_last_line_follows_what_happens() {
+    let (mut t, shown, line) = watching(PLAIN);
+    // What was drawn since the last look.
+    let look = |line: &Shown| std::mem::take(&mut *line.borrow_mut());
+    let status = |text: &str| text.rsplit_once('●').map(|(_, rest)| rest.trim().split('\x1b').next().unwrap().to_string());
+    let (a, b, c, d) = (line.clone(), line.clone(), line.clone(), line.clone());
+    let (path, conflict, fake) = (t.path("new.txt"), t.path("new.txt"), t.drive.clone());
+    let old = std::time::SystemTime::now() - Duration::from_secs(5);
+    let write = move |path: &std::path::Path, text: &str| {
+        fs::write(path, text).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    };
+    let steps: Vec<Box<dyn FnMut() -> bool>> = vec![
+        Box::new(move || { assert_eq!(status(&look(&a)).unwrap(), "Monitoring · 26 files, 5 folders in sync · Ctrl+C to stop"); false }),
+        Box::new(move || { assert!(!look(&b).contains("Monitoring"), "not drawn again"); write(&path, "1"); true }),
+        Box::new(move || {
+            let text = status(&look(&c)).unwrap();
+            assert!(text.starts_with("Monitoring · 27 files, 5 folders in sync · last change ") && text.ends_with(" · Ctrl+C to stop"), "{text}");
+            write(&conflict, "here");
+            fake.write(&fake.find("new.txt"), "there");
+            true
+        }),
+        Box::new(move || {
+            let text = look(&d);
+            assert!(status(&text).unwrap().starts_with("Monitoring · 1 conflict, use --resolve · 27 files, 5 folders in sync · last"), "{text:?}");
+            false
+        }),
+    ];
+    assert!(matches!(watch(&mut t.sync, &mut Steps(steps), Duration::from_secs(5), &|_| Ok(())), Err(Error::Stopped)));
+    t.sync.end();
+    assert!(line.borrow().ends_with("\x1b[2A\x1b[J"), "gone at the end: {:?}", line.borrow());
+    let text = shown.borrow().clone();
+    assert_eq!(text.matches("[\n").count(), 1, "one empty line, above the first message: {text}");
+    assert!(text.starts_with("[✓ In sync: 26 files, 5 folders][\n") && text.contains("✓ Uploaded new.txt]") && text.contains("! 1 conflict:") && !text.contains("Monitoring"), "{text}");
+}
+
+#[test]
+fn the_last_line_is_back_after_a_deletion() {
+    let (mut t, shown, line) = watching(DELETE);
+    let (path, a, b) = (t.path("d0"), line.clone(), line.clone());
+    let steps: Vec<Box<dyn FnMut() -> bool>> = vec![
+        Box::new(move || { fs::remove_file(&path).unwrap(); true }),
+        Box::new(move || {
+            assert!(a.borrow().ends_with(" to the Drive trash…\x1b[K\n\x1b[J"), "{:?}", a.borrow());
+            std::thread::sleep(Duration::from_millis(1100));
+            false
+        }),
+        Box::new(move || {
+            let text = b.borrow().clone();
+            assert!(text.ends_with(" · Ctrl+C to stop\x1b[K\n\x1b[J") && text.contains("● Monitoring · 25 files, 5 folders"), "{text:?}");
+            false
+        }),
+    ];
+    assert!(matches!(watch(&mut t.sync, &mut Steps(steps), Duration::from_secs(5), &|_| Ok(())), Err(Error::Stopped)));
+    assert!(shown.borrow().contains("✓ Moved to Drive trash: d0]"), "{}", shown.borrow());
+}
+
+#[test]
+fn an_outage_is_shown_in_the_last_line() {
+    let (mut t, shown, line) = watching(PLAIN);
+    let (tries, slept) = (Rc::new(Cell::new(0)), Cell::new(0));
+    let failing = tries.clone();
+    *t.drive.after_changes.borrow_mut() = Some(Box::new(move || {
+        failing.set(failing.get() - 1);
+        if (0..3).contains(&failing.get()) { Err(Error::Temporary("Dns Failed".into())) } else { Ok(()) }
+    }));
+    let steps: Vec<Box<dyn FnMut() -> bool>> = vec![Box::new(move || { tries.set(3); true }), Box::new(|| false)];
+    let drawn = line.clone();
+    let sleep = |_| {
+        let text = std::mem::take(&mut *drawn.borrow_mut());
+        assert!(text.contains("● Drive can't be reached, trying again · Dns Failed · Ctrl+C to stop"), "{text:?}");
+        slept.set(slept.get() + 1);
+        Ok(())
+    };
+    assert!(matches!(watch(&mut t.sync, &mut Steps(steps), Duration::from_secs(5), &sleep), Err(Error::Stopped)));
+    assert!(slept.get() >= 2, "{}", slept.get());
+    assert!(line.borrow().contains("● Monitoring · 26 files"), "{:?}", line.borrow());
+    let text = shown.borrow().clone();
+    assert!(text.contains("  ✓ Connected to Drive again after ") && !text.contains("reached"), "{text}");
 }
 
 // --- the saved list of the Drive folder
@@ -2872,6 +3071,7 @@ fn a_preview_uses_the_list_but_leaves_it_alone() {
     t.sync.end();
     let path = t.tmp.path().canonicalize().unwrap().join("drive-cache");
     let before = fs::read(&path).unwrap();
+    #[cfg(unix)]
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     meanwhile(&mut t);
     t.restart(Setup { apply: false, ..DELETE_ANY });
@@ -3028,7 +3228,7 @@ fn the_start_shows_what_is_kept_on_one_side() {
     fs::remove_dir_all(t.path("e")).unwrap();
     let (mut t, shown, _) = watch_from(t, PLAIN);
     let text = settled(&mut t, &shown);
-    assert!(text.starts_with("[✓ In sync: 26 files, 5 folders][  e/ deleted locally, kept on Drive (3 items, deletions = never)][\nWatching"), "{text}");
+    assert!(text.starts_with("[✓ In sync: 26 files, 5 folders][  e/ deleted locally, kept on Drive (3 items, deletions = never)]"), "{text}");
 }
 
 #[test]
@@ -3037,9 +3237,10 @@ fn a_solved_problem_is_told_while_watching() {
     settled(&mut t, &shown);
     let path = t.write("closed.txt", "x");
     age(&path);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    let closed = close(&path);
     let text = settled(&mut t, &shown);
     assert!(text.contains("! 1 item needs attention:\n    closed.txt: cannot read"), "{text}");
+    drop(closed);
     fs::remove_file(&path).unwrap();
     let text = settled(&mut t, &shown);
     assert!(text.ends_with("  ✓ In sync: 26 files, 5 folders]"), "{text}");
@@ -3281,7 +3482,7 @@ fn child_of(t: &Test, folder: &str, name: &str) -> String {
 #[test]
 fn many_folders_are_deleted_at_the_same_time() {
     let mut t = many_folders_deleted();
-    t.drive.delay.store(20, SeqCst);
+    t.drive.delay.store(100, SeqCst); // enough for slow computers
     let before = t.drive.log.borrow().len();
     t.cycles(1);
     assert!(packages(&t).is_empty());
@@ -3389,13 +3590,85 @@ type Answer = Box<dyn Fn(&str) -> Option<usize>>;
 
 /// Run setup with these answers, one for each question. Returns the outcome and
 /// everything that was shown.
-fn set_up(t: &Test, choices: Vec<Answer>) -> (Result<bool>, String) {
-    use gdmon::setup::{run, Console, Early};
+fn set_up(t: &Test, mut choices: Vec<Answer>) -> (Result<bool>, String) {
+    // With the account of the folder, which is not what most tests are about.
+    let line = format!("account = {ME}\n");
+    let old = fs::read_to_string(t.path(".drive")).ok().filter(|old| !old.is_empty() && !old.contains("account = me"));
+    if let Some(old) = &old {
+        t.write(".drive", &format!("{line}{old}"));
+    }
+    if !t.path(".drive").exists() {
+        choices.insert(0, enter()); // a new folder: the account is asked for first
+    }
+    let done = set_up_with(t, &People::new(t, &[ME]), choices);
+    if old.is_some() {
+        t.write(".drive", &setup_file(t).replacen(&line, "", 1));
+    }
+    done
+}
+
+const ME: &str = "me@x.com";
+
+/// The accounts on this computer. All see the same Drive.
+struct People {
+    root: PathBuf,
+    drive: Rc<Fake>,
+    here: RefCell<Vec<String>>,
+    /// Whom the browser signs in, or why not.
+    browser: RefCell<Vec<std::result::Result<&'static str, &'static str>>>,
+    /// Those whose login is no longer good.
+    expired: RefCell<Vec<&'static str>>,
+    opened: RefCell<Vec<String>>,
+}
+
+impl People {
+    fn new(t: &Test, here: &[&str]) -> People {
+        People { root: t.root.clone(), drive: t.drive.clone(), here: RefCell::new(here.iter().map(|e| e.to_string()).collect()), browser: RefCell::default(), expired: RefCell::default(), opened: RefCell::default() }
+    }
+}
+
+impl gdmon::setup::Accounts for People {
+    fn list(&self) -> Result<Vec<String>> {
+        Ok(self.here.borrow().clone())
+    }
+    fn saved(&self, email: &str) -> Result<Option<gdmon::setup::Session>> {
+        self.opened.borrow_mut().push(email.into());
+        Ok(self.here.borrow().iter().any(|e| e == email).then(|| self.session(email)))
+    }
+    fn sign_in(&self, email: Option<&str>) -> Result<gdmon::setup::Opened> {
+        use gdmon::setup::Opened;
+        self.opened.borrow_mut().push(format!("browser {}", email.unwrap_or("any")));
+        Ok(match self.browser.borrow_mut().remove(0) {
+            Ok(email) => {
+                self.expired.borrow_mut().retain(|e| *e != email);
+                let mut here = self.here.borrow_mut();
+                here.push(email.into());
+                here.sort();
+                here.dedup();
+                Opened::Yes(self.session(email))
+            }
+            Err(why) => Opened::No(why.into()),
+        })
+    }
+}
+
+impl People {
+    fn session(&self, account: &str) -> gdmon::setup::Session {
+        use gdmon::setup::{Early, Session};
+        let old = gdmon::config::saved(&self.root).map(|c| c.folder_id).unwrap_or_default();
+        let drive: Arc<dyn Drive> = Arc::new(Shared { fake: self.drive.clone(), turn: Mutex::new(()) });
+        let expired = self.expired.borrow().contains(&account);
+        let early = if expired { Early::failed(&old, || Error::Auth("expired".into())) } else { Early::now(&*drive, &old) };
+        Session { account: account.into(), drive, early }
+    }
+}
+
+/// Run setup with these accounts.
+fn set_up_with(t: &Test, people: &People, choices: Vec<Answer>) -> (Result<bool>, String) {
+    use gdmon::setup::{run, Console};
     let (said, choices) = (RefCell::new(String::new()), RefCell::new(choices.into_iter()));
     let say = |text: &str| *said.borrow_mut() += &format!("{text}\n");
-    let drive = Shared { fake: t.drive.clone(), turn: Mutex::new(()) };
-    let old = gdmon::config::saved(&t.root).unwrap().folder_id;
-    let outcome = run(&t.root, &drive, &Early::now(&drive, &old), &Console {
+    let outcome = run(&t.root, people, &Console {
         say: &say,
         clear: &|| say("(clear)"),
         edit: &|path| {
@@ -3467,24 +3740,23 @@ fn setup_with_enter_only_takes_the_defaults() {
     t.drive.trash(&t.drive.folder("Old"));
     let (outcome, said) = set_up(&t, enters(6));
     assert!(outcome.unwrap());
-    contains!(&said, "  Which folder in My Drive?  (1 of 5)\n\n  ❯ photos/\n    Work/\n\n", "✓ Drive folder    Top/photos\n",
-              "Which way to sync?  (2 of 5)\n\n  ❯ Both            changes go both ways  (default)\n    Upload only     never changes local files\n",
-              "Sync deletions too?  (3 of 5)\n\n  ❯ Never    ", "Skip common files?  (4 of 5)\n\n  ❯ Yes   ", "Change advanced settings?  (5 of 5)\n\n  ❯ No              keep them", "✓ Advanced        Auto files at once · check every 5 s · keep deleted files 3 days\n",
+    contains!(&said, "  Which Google account should this folder use?  (1 of 6)\n\n  ❯ me@x.com\n    Add another account  opens your browser\n", "✓ Google account  me@x.com\n", "  Which folder in My Drive?  (2 of 6)\n\n  ❯ photos/\n    Work/\n\n", "✓ Drive folder    Top/photos\n",
+              "Which way to sync?  (3 of 6)\n\n  ❯ Both            changes go both ways  (default)\n    Upload only     never changes local files\n",
+              "Sync deletions too?  (4 of 6)\n\n  ❯ Never    ", "Ignore common files?  (5 of 6)\n\n  ❯ Yes   ", "Change advanced settings?  (6 of 6)\n\n  ❯ No              keep them", "✓ Advanced        Auto files at once · check every 5 s · keep deleted files 3 days\n",
               "Save these settings?\n\n  ❯ Yes");
-    contains!(shown_settings(&t), "  Current settings  ", "Top/photos ", "    Skip files      10 rules  ");
+    contains!(shown_settings(&t), "  Current settings\n", "Top/photos ", "    Ignore files    10 rules  ");
     let config = gdmon::config::Config::load(&t.root).unwrap();
-    assert_eq!(config, gdmon::config::Config { folder_id: photos.clone(), ..Default::default() }, "defaults are not written");
+    assert_eq!(config, gdmon::config::Config { account: ME.into(), folder_id: photos.clone(), ..Default::default() }, "defaults are not written");
     contains!(setup_file(&t), &format!("\nfolder_id = {photos}\n"), "# direction = upload", "# deletions = always");
     contains!(fs::read_to_string(t.path(".driveignore")).unwrap(), "\n.env\n", "\nnode_modules\n");
     assert!(!t.drive.calls.borrow().iter().any(|c| ["create", "update"].contains(c)), "Drive is only read");
     // Again: all of it is shown, and may be left alone.
     let before = setup_file(&t);
     let (outcome, said) = set_up(&t, vec![escape()]);
-    assert!(outcome.unwrap() && said.contains("Current settings") && !said.contains("✓"), "{said}");
-    contains!(&said, "  Current settings                    Default    Choices\n\n    Local folder    ", &format!("  ❯ {:<16}{:<16}  created 3 May 2024 · modified 4 Jun 2025\n", "Drive folder", "Top/photos"), "    Direction       Both              Both       Both / Upload / Download\n",
-              "    Deletions       Never             Never      Never / Always\n", "    Skip files      10 rules          10 rules   Names, in .driveignore\n", "    Files at once   Auto              Auto       Auto / 1-200\n", "    Check every     5 seconds         5 seconds  1-86400 seconds\n",
-              "    Keep deleted    3 days            3 days     Any number of days / Forever\n", "\n\n    Save            nothing changed\n    Reset           back to the defaults\n", "Enter change   Esc close");
-    assert!(said.contains("  ❯ Drive folder    Top/photos ") && said.contains("4 Jun 2025\n\n    Direction "), "{said}");
+    assert!(outcome.unwrap());
+    contains!(&said, "  Current settings\n\n    Local folder    ", "  ❯ Google account  me@x.com          signed in · switch or add another\n", &format!("    {:<16}{:<16}  created 3 May 2024 · modified 4 Jun 2025\n\n{:38}Default    Choices\n    Direction       Both              Both       Both / Upload / Download\n", "Drive folder", "Top/photos", ""),
+              "    Deletions       Never             Never      Never / Always\n", "    Ignore files    10 rules          10 rules   Names, in .driveignore\n", "    Files at once   Auto              Auto       Auto / 1-200\n", "    Check every     5 seconds         5 seconds  1-86400 seconds\n",
+              "    Keep deleted    3 days            3 days     Any number of days / Forever\n    Ignore files ", "\n\n    Save            nothing changed\n    Reset           back to the defaults\n", "Enter change   Esc close");
     assert!(said.lines().all(|line| line.contains("Local folder") || line.chars().count() < 80), "{said}");
     assert!(set_up(&t, vec![pick("Save")]).0.unwrap());
     assert_eq!(setup_file(&t), before);
@@ -3497,10 +3769,10 @@ fn setup_saves_every_answer() {
     let b = t.drive.folder("b");
     let (outcome, said) = set_up(&t, vec![pick("b/"), pick("Upload"), pick("Always"), pick("No"), pick("Yes"), pick("64"), pick("30 s"), pick("Forever"), enter()]);
     assert!(outcome.unwrap());
-    contains!(&said, "what you delete here goes to the Drive trash", "(6 of 8)", "(7 of 8)", "(8 of 8)");
+    contains!(&said, "what you delete here goes to the Drive trash", "(7 of 9)", "(8 of 9)", "(9 of 9)");
     contains!(setup_file(&t), &format!("folder_id = {b}\n"), "\ndirection = upload\n", "\ndeletions = always\n", "\nparallel = 64\n", "\ninterval = 30\n", "\nrecovery_days = 0\n");
     assert!(!t.path(".driveignore").exists());
-    contains!(shown_settings(&t), "Top/b ", "    Direction       Upload only  ", "    Skip files      None              10 rules   Common files / None\n", "    Files at once   64 ", "    Check every     30 seconds ", "    Keep deleted    Forever ");
+    contains!(shown_settings(&t), "Top/b ", "    Direction       Upload only  ", "    Ignore files    None              10 rules   Common files / None\n", "    Files at once   64 ", "    Check every     30 seconds ", "    Keep deleted    Forever ");
 }
 
 #[test]
@@ -3518,11 +3790,11 @@ fn setup_changes_one_setting_at_a_time() {
     t.write(".drive", &file);
     let (outcome, said) = set_up(&t, vec![
         pick("Files"), pick("Auto"), pick("Check"), pick("5 s"), pick("Keep"), pick("7 days"), pick("Deletions"), pick("Always"), pick("Direction"), pick("Download"),
-        pick("Skip"), pick("Yes"), pick("Drive"), pick("a/"), pick("Save"), enter(),
+        pick("Ignore"), pick("Yes"), pick("Drive"), pick("a/"), pick("Save"), enter(),
     ]);
     assert!(outcome.unwrap());
     contains!(&said, "    16\n  ❯ 20              (current)\n    32\n", "    5 seconds       (default)\n  ❯ 7 seconds       (current)\n    10 seconds\n", "    30 days\n  ❯ 90 days         (current)\n    Forever\n",
-              "  ❯ b/  (current)\n", "  ❯ Drive folder    Top/a *\n", "    Skip files      10 rules *  ", "    Save            7 changes *\n", "! This is another Drive folder than before");
+              "  ❯ b/  (current)\n", "  ❯ Drive folder    Top/a *\n", "    Ignore files    10 rules *  ", "    Save            7 changes *\n", "! This is another Drive folder than before");
     let now = setup_file(&t);
     contains!(&now, "# mine\n", &format!("folder_id = {a}\n"), "\n# parallel = 20\n", "\ninterval = 5\n", "\nrecovery_days = 7\n", "deletions = always\n", "direction = download\n", "ignore = [\"x\",\n  # interval = 5\n]\n");
     assert!(t.path(".driveignore").exists());
@@ -3548,9 +3820,9 @@ fn setup_asks_before_changes_are_lost() {
     assert_eq!(setup_file(&t), format!("{file}deletions = always\n"));
     // Another Drive folder: not without a yes.
     t.write(".drive", &file);
-    assert!(!set_up(&t, vec![enter(), pick("a/"), pick("Save"), pick("No"), escape(), pick("No")]).0.unwrap());
+    assert!(!set_up(&t, vec![pick("Drive"), pick("a/"), pick("Save"), pick("No"), escape(), pick("No")]).0.unwrap());
     assert_eq!(setup_file(&t), file);
-    assert!(set_up(&t, vec![enter(), pick("a/"), pick("Save"), pick("Yes")]).0.unwrap());
+    assert!(set_up(&t, vec![pick("Drive"), pick("a/"), pick("Save"), pick("Yes")]).0.unwrap());
     assert_eq!(setup_file(&t), format!("folder_id = {a}\n"));
 }
 
@@ -3560,12 +3832,12 @@ fn setup_opens_the_file_with_rules() {
     let file = format!("folder_id = {}\nignore = [\"mine\"]\n", t.drive.folder("a"));
     t.write(".drive", &file);
     t.write(".driveignore", "old");
-    let (outcome, said) = set_up(&t, vec![pick("Skip"), escape()]);
+    let (outcome, said) = set_up(&t, vec![pick("Ignore"), escape()]);
     assert!(outcome.unwrap() && said.contains("(edit .driveignore)") && !said.contains('!'), "{said}");
-    contains!(said.rsplit_once("Current settings").unwrap().1, "  ❯ Skip files      2 rules ");
+    contains!(said.rsplit_once("Current settings").unwrap().1, "  ❯ Ignore files    2 rules ");
     assert!(!said.contains("mine"), "the list in .drive is not shown: {said}");
     t.write("no-editor", "");
-    contains!(set_up(&t, vec![pick("Skip"), escape()]).1, "  ! Open .driveignore in a text editor to change this\n");
+    contains!(set_up(&t, vec![pick("Ignore"), escape()]).1, "  ! Open .driveignore in a text editor to change this\n");
     // It stays when something else is changed.
     assert!(set_up(&t, vec![pick("Deletions"), pick("Always"), pick("Save")]).0.unwrap());
     assert_eq!(setup_file(&t), format!("{file}deletions = always\n"));
@@ -3603,7 +3875,7 @@ fn setup_resets_to_the_defaults() {
     let (outcome, said) = set_up(&t, vec![pick("Files"), pick("16"), pick("Reset"), pick("Yes"), escape()]);
     assert!(outcome.unwrap());
     contains!(said.rsplit_once("Current settings").unwrap().1, "Files at once   Auto  ", "nothing changed");
-    contains!(shown_settings(&t), "Top/a ", "Direction       Both  ", "Deletions       Never  ", "Skip files      1 rule ", 
+    contains!(shown_settings(&t), "Top/a ", "Direction       Both  ", "Deletions       Never  ", "Ignore files    1 rule ", 
               "Files at once   Auto ", "Check every     5 seconds ", "Keep deleted    3 days ");
     assert_eq!(gdmon::config::Config::load(&t.root).unwrap(), gdmon::config::Config { folder_id: a, ..Default::default() });
     contains!(setup_file(&t), "# direction = upload", "# ignore = ");
@@ -3619,15 +3891,15 @@ fn setup_offers_the_folder_from_before_wherever_it_is() {
     let deep = t.drive.put("deep", None, &a);
     let file = format!("folder_id = {deep}\n");
     t.write(".drive", &file);
-    let (outcome, said) = set_up(&t, vec![enter(), enter(), escape()]);
+    let (outcome, said) = set_up(&t, vec![pick("Drive"), enter(), escape()]);
     assert!(outcome.unwrap() && said.contains("  ❯ Top/a/deep/  (current)\n    a/\n") && !said.contains("change *"), "{said}");
     assert_eq!(setup_file(&t), file, "Enter keeps it");
     // Another one and back again, by its whole path.
-    let (outcome, said) = set_up(&t, vec![enter(), pick("a/"), enter(), pick("Top/a/deep/"), escape()]);
+    let (outcome, said) = set_up(&t, vec![pick("Drive"), pick("a/"), enter(), pick("Top/a/deep/"), escape()]);
     assert!(outcome.unwrap() && said.contains("Top/a *\n"), "{said}");
     t.drive.trash(&deep);
-    let (outcome, said) = set_up(&t, vec![enter(), enter(), pick("Save"), enter()]);
-    assert!(outcome.unwrap() && said.contains("  ❯ Drive folder    Not found         choose another one\n") && !said.contains("a/deep"), "{said}");
+    let (outcome, said) = set_up(&t, vec![pick("Drive"), enter(), pick("Save"), enter()]);
+    assert!(outcome.unwrap() && said.contains("    Drive folder    Not found         choose another one\n") && !said.contains("a/deep"), "{said}");
     contains!(setup_file(&t), &format!("folder_id = {a}\n"));
 }
 
@@ -3658,6 +3930,161 @@ fn setup_without_folders_or_connection_saves_nothing() {
     t.drive.offline.set(true);
     assert!(matches!(set_up(&t, vec![]).0, Err(Error::Temporary(_))));
     assert!(!t.path(".drive").exists());
+}
+
+#[test]
+fn setup_always_asks_for_the_account() {
+    // One, two or none: the user chooses, and nothing is chosen for them.
+    for (here, chosen, expected) in [(&[ME][..], enter(), ME), (&["a@x.com", ME], pick(ME), ME), (&["a@x.com", ME], enter(), "a@x.com"), (&[], enter(), "new@x.com"), (&[ME], pick("Add another"), "new@x.com")] {
+        let t = new_folder();
+        let a = t.drive.folder("a");
+        let people = People::new(&t, here);
+        people.browser.replace(vec![Ok("new@x.com")]);
+        let mut answers = vec![chosen];
+        answers.extend(enters(6));
+        let (outcome, said) = set_up_with(&t, &people, answers);
+        assert!(outcome.unwrap(), "{said}");
+        assert_eq!(here.is_empty(), said.contains("❯ Add an account  opens your browser"), "{said}");
+        let config = gdmon::config::Config::load(&t.root).unwrap();
+        assert_eq!((config.account.as_str(), &config.folder_id), (expected, &a));
+        assert_eq!(people.opened.borrow().len(), 1);
+    }
+    // Esc changes nothing.
+    let t = new_folder();
+    assert!(!set_up_with(&t, &People::new(&t, &[ME]), vec![escape()]).0.unwrap() && !t.path(".drive").exists());
+}
+
+#[test]
+fn setup_goes_on_after_a_failed_sign_in() {
+    let t = new_folder();
+    t.drive.folder("a");
+    let people = People::new(&t, &[ME]);
+    people.browser.replace(vec![Err(""), Err("You signed in as b, but c is needed."), Ok("new@x.com")]);
+    let mut answers = vec![pick("Add"), enter(), enter()]; // the mark stays where it was
+    answers.extend(enters(6));
+    let (outcome, said) = set_up_with(&t, &people, answers);
+    assert!(outcome.unwrap() && said.matches("✗ ").count() == 1 && said.contains("✗ You signed in as b, but c is needed.\n"), "{said}");
+    contains!(setup_file(&t), "\naccount = new@x.com\n");
+}
+
+#[test]
+fn setup_shows_an_unfinished_file_as_settings() {
+    let t = new_folder();
+    t.write(".drive", "");
+    t.drive.folder("Work"); t.drive.file("budget.xlsx", "x");
+    let photos = t.drive.folder("photos");
+    t.drive.put("inside", None, &photos);
+    t.drive.trash(&t.drive.folder("Old"));
+    let (outcome, said) = set_up(&t, vec![enter(), enter(), enter(), pick("Save")]);
+    assert!(outcome.unwrap());
+    contains!(&said, "  Set up this folder\n\n    Local folder    ", "  ❯ Google account  None              Enter to choose one\n    Drive folder    None\n\n", "    Ignore files    10 rules *        10 rules   Common files / None\n",
+              "    Save            choose a Google account and a Drive folder first\n",
+              "  Which Google account should this folder use?\n\n  ❯ me@x.com\n    Add another account  opens your browser\n", "  Which folder in My Drive?\n\n  ❯ photos/\n    Work/\n\n",
+              "  ❯ Google account  me@x.com *        signed in · switch or add another\n    Drive folder    Top/photos *\n", "    Save            3 changes *\n");
+    assert!(!said.contains("another Drive folder than before"), "there was none: {said}");
+    let config = gdmon::config::Config::load(&t.root).unwrap();
+    assert_eq!((config.account.as_str(), config.folder_id), (ME, photos));
+    contains!(fs::read_to_string(t.path(".driveignore")).unwrap(), "\n.env\n");
+}
+
+#[test]
+fn setup_leaves_an_unfinished_file_alone() {
+    for stop in 0..6 {
+        let t = new_folder();
+        t.drive.folder("a");
+        t.write(".drive", "");
+        let (outcome, said) = set_up(&t, match stop {
+            0 => vec![escape()],
+            1 => vec![enter(), escape(), escape()],
+            2 => vec![enter(), enter(), escape(), escape()],
+            3 => vec![pick("Direction"), pick("Upload"), pick("Save"), pick("Reset"), escape()],
+            4 => vec![enter(), enter(), enter(), escape(), escape(), escape(), pick("No")],
+            _ => vec![enter(), enter(), enter(), escape(), pick("No")],
+        });
+        assert!(!outcome.unwrap(), "{stop} {said}");
+        assert_eq!(said.contains("! Choose a Google account and a Drive folder first"), stop == 3, "{said}");
+        assert!(stop != 3 || said.rsplit_once("Set up").unwrap().1.contains("Direction       Both "), "reset: {said}");
+        assert_eq!(stop >= 4, said.contains("Save your changes?"));
+        assert!(setup_file(&t).is_empty() && !t.path(".driveignore").exists());
+    }
+}
+
+#[test]
+fn setup_adds_the_account_to_an_older_folder() {
+    let t = new_folder();
+    let file = format!("folder_id = {}\ninterval = 9\n", t.drive.folder("a"));
+    t.write(".drive", &file);
+    let (outcome, said) = set_up_with(&t, &People::new(&t, &[ME]), vec![enter(), enter(), escape(), pick("No")]);
+    assert!(!outcome.unwrap() && said.contains("  ❯ Google account  None              Enter to choose one\n    Drive folder    Unknown           sign in to see it\n") && said.contains("  ❯ Google account  me@x.com *        signed in · switch or add another\n    Drive folder    Top/a "), "{said}");
+    assert_eq!(setup_file(&t), file);
+    assert!(set_up_with(&t, &People::new(&t, &[ME]), vec![enter(), enter(), pick("Save")]).0.unwrap());
+    assert_eq!(setup_file(&t), format!("account = {ME}\n{file}"));
+}
+
+#[test]
+fn setup_with_another_account_asks_for_its_folder() {
+    let t = new_folder();
+    let (a, b) = (t.drive.folder("a"), t.drive.folder("b"));
+    let file = format!("account = {ME}\nfolder_id = {a}\n");
+    let both = &[ME, "you@x.com"][..];
+    let changed = format!("account = you@x.com\nfolder_id = {b}\n");
+    // Also when the account of the folder is signed out.
+    for here in [both, &both[1..]] {
+        t.write(".drive", &file);
+        let (outcome, said) = set_up_with(&t, &People::new(&t, here), vec![enter(), pick("you@"), pick("b/"), pick("Save"), enter()]);
+        assert!(outcome.unwrap() && said.starts_with("(clear)\n\n  Current settings\n"), "{said}");
+        assert_eq!(said.contains("❯ me@x.com  (current)\n    you@x.com\n"), here.len() == 2, "{said}");
+        contains!(&said, "Google account  you@x.com *       signed in · switch or add another\n", "Top/b *\n", "2 changes *", "! This is another Google account and Drive folder than before.");
+        assert_eq!(setup_file(&t), changed);
+    }
+    // Without a folder the account stays too, and there and back is no change.
+    t.write(".drive", &file);
+    let (outcome, said) = set_up_with(&t, &People::new(&t, both), vec![pick("Google"), pick("you@"), escape(), escape()]);
+    assert!(outcome.unwrap() && !said.contains(" *"), "{said}");
+    let there_and_back = vec![pick("Google"), pick("you@"), pick("b/"), pick("Google"), pick(ME), pick("a/"), escape()];
+    assert!(set_up_with(&t, &People::new(&t, both), there_and_back).0.unwrap());
+    assert!(set_up_with(&t, &People::new(&t, &both[1..]), vec![enter(), pick("you@"), escape(), escape()]).0.unwrap());
+    assert_eq!(setup_file(&t), file);
+    // Back to the defaults: the account stays.
+    assert!(set_up_with(&t, &People::new(&t, both), vec![pick("Reset"), pick("Yes"), escape()]).0.unwrap());
+    let config = gdmon::config::Config::load(&t.root).unwrap();
+    assert_eq!((config.account.as_str(), config.folder_id), (ME, a));
+}
+
+#[test]
+fn setup_signs_in_again() {
+    let t = new_folder();
+    let file = format!("account = {ME}\nfolder_id = {}\n", t.drive.folder("a"));
+    t.write(".drive", &file);
+    // Signed out: the account of the folder is offered all the same.
+    let people = People::new(&t, &["you@x.com"]);
+    people.browser.replace(vec![Ok(ME)]);
+    let (outcome, said) = set_up_with(&t, &people, vec![enter(), enter(), escape()]);
+    contains!(&said, "  ❯ Google account  me@x.com          signed out · Enter to sign in\n    Drive folder    Unknown           sign in to see it\n", "  ❯ Google account  me@x.com          signed in · switch or add another\n    Drive folder    Top/a ");
+    assert!(outcome.unwrap() && said.contains("    you@x.com\n  ❯ me@x.com  (current)  signed out, opens your browser\n"), "{said}");
+    // Expired, which only Google can tell.
+    let people = People::new(&t, &[ME]);
+    people.browser.replace(vec![Ok(ME)]);
+    people.expired.replace(vec![ME]);
+    let (outcome, said) = set_up_with(&t, &people, vec![enter(), enter(), escape()]);
+    assert!(outcome.unwrap() && said.contains("❯ me@x.com  (current)  signed out"), "{said}");
+    assert_eq!(*people.opened.borrow(), [ME.to_string(), format!("browser {ME}")]);
+    assert_eq!(setup_file(&t), file);
+    // While it is signed out: the Drive folder leads there too, and all else can be changed.
+    let people = People::new(&t, &[]);
+    people.browser.replace(vec![Ok(ME)]);
+    let (outcome, said) = set_up_with(&t, &people, vec![pick("Drive"), enter(), enter(), escape()]);
+    assert!(outcome.unwrap() && said.contains("Which folder in My Drive?\n\n  ❯ a/  (current)"), "{said}");
+    assert!(set_up_with(&t, &People::new(&t, &[]), vec![pick("Deletions"), pick("Always"), pick("Save")]).0.unwrap());
+    assert_eq!(setup_file(&t), format!("{file}deletions = always\n"));
+    t.write(".drive", &file);
+    // Another one that turns out to be expired once its folders are needed.
+    let people = People::new(&t, &[ME, "you@x.com"]);
+    people.browser.replace(vec![Ok("you@x.com")]);
+    people.expired.replace(vec!["you@x.com"]);
+    let (outcome, said) = set_up_with(&t, &people, vec![enter(), pick("you@"), pick("you@"), pick("a/"), escape(), pick("No")]);
+    assert!(!outcome.unwrap() && said.contains("    you@x.com  signed out, opens your browser\n"), "{said}");
+    assert_eq!(*people.opened.borrow(), [ME, "you@x.com", "browser you@x.com"]);
 }
 
 // --- new settings while running
@@ -3699,6 +4126,14 @@ fn new_settings_are_noticed() {
         assert_eq!(s.look(&drive), reload, "{line}");
     }
     assert!(t.drive.calls.borrow().is_empty(), "Drive is not asked about these");
+    // Another account, even with another folder: end, whatever Drive says.
+    for text in [format!("account = {ME}\n{base}"), format!("account = {ME}\nfolder_id = {b}\n")] {
+        save_settings(&t, &base, 58);
+        let mut s = start();
+        save_settings(&t, &text, 57);
+        assert!(matches!(s.look(&drive), Reload::Stop(text) if text.contains("another Google account") && text.contains("Start gdmon again")));
+    }
+    assert!(t.drive.calls.borrow().is_empty());
     // A mistake is told once. The old settings stay until it is corrected.
     save_settings(&t, &base, 55);
     let mut s = start();

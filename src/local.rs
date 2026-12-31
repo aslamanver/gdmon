@@ -6,19 +6,13 @@ use std::cell::RefCell;
 use chrono::{Local as Clock, NaiveDateTime};
 use md5::{Digest, Md5};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::system::{self, patiently, place, stamp, Stamp};
 use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
-
-type Stamp = (u64, u64, u64, i64, i64, i64, i64);
-
-fn stamp(m: &Metadata) -> Stamp {
-    (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
-}
 
 /// Most threads used for reading files; more would only hog the computer.
 const READERS: usize = 4;
@@ -40,7 +34,7 @@ pub fn md5_of(path: &Path) -> Result<String> {
 /// Read a file that must not change meanwhile.
 fn md5_steady(path: &Path, before: Stamp) -> Result<String> {
     let value = md5_of(path)?;
-    if stamp(&fs::symlink_metadata(path)?) != before {
+    if stamp(path, &fs::symlink_metadata(path)?)? != before {
         return Err(Error::changed("file is still being written"));
     }
     Ok(value)
@@ -78,9 +72,9 @@ pub struct Local {
 
 impl Local {
     pub fn new(root: &Path, recovery: &Path, settle: Duration) -> Result<Self> {
-        let m = fs::metadata(root)?;
+        let now = stamp(root, &fs::metadata(root)?)?;
         Ok(Local {
-            root: root.into(), recovery: recovery.into(), settle, tidy: false, identity: (m.dev(), m.ino()),
+            root: root.into(), recovery: recovery.into(), settle, tidy: false, identity: (now.0, now.1),
             hashes: HashMap::new(), names: HashMap::new(),
         })
     }
@@ -94,15 +88,15 @@ impl Local {
                 return Err(Error::item(format!("local folder is unavailable: {}", parent_of(rel))));
             }
         }
-        Ok(self.root.join(rel))
+        Ok(place(&self.root, rel))
     }
 
-    fn md5(&mut self, path: &Path, meta: &Metadata) -> Result<String> {
-        if let Some(known) = self.hashes.get(&stamp(meta)) {
+    fn md5(&mut self, path: &Path, stamp: Stamp) -> Result<String> {
+        if let Some(known) = self.hashes.get(&stamp) {
             return Ok(known.clone());
         }
-        let value = md5_steady(path, stamp(meta))?;
-        self.hashes.insert(stamp(meta), value.clone());
+        let value = md5_steady(path, stamp)?;
+        self.hashes.insert(stamp, value.clone());
         Ok(value)
     }
 
@@ -113,26 +107,28 @@ impl Local {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        if meta.is_dir() {
-            return Ok(Some(Entry { ino: meta.ino(), ..Entry::dir(rel) }));
-        }
-        if !meta.is_file() {
+        if !meta.is_dir() && !meta.is_file() {
             return Err(special(&meta));
         }
-        let md5 = self.md5(&path, &meta)?;
-        Ok(Some(Entry { ino: meta.ino(), size: meta.size(), ..Entry::file(rel, md5) }))
+        let stamp = stamp(&path, &meta)?;
+        if meta.is_dir() {
+            return Ok(Some(Entry { ino: stamp.1, ..Entry::dir(rel) }));
+        }
+        let md5 = self.md5(&path, stamp)?;
+        Ok(Some(Entry { ino: stamp.1, size: stamp.2, ..Entry::file(rel, md5) }))
     }
 
     /// Was this file changed so recently that it may still be being written?
     pub fn is_fresh(&self, rel: &str) -> bool {
-        let changed = self.root.join(rel).metadata().and_then(|m| m.modified());
+        let changed = place(&self.root, rel).metadata().and_then(|m| m.modified());
         changed.is_ok_and(|t| t.elapsed().is_ok_and(|age| age < self.settle))
     }
 
     pub fn scan(&mut self, patterns: &[String]) -> Result<Scan> {
         let meta = self.root.symlink_metadata()
             .map_err(|e| Error::fatal(format!("Local folder is unavailable: {e}")))?;
-        if (meta.dev(), meta.ino()) != self.identity {
+        let now = stamp(&self.root, &meta)?;
+        if (now.0, now.1) != self.identity {
             return Err(Error::fatal("The local folder was replaced while syncing; stopping to be safe"));
         }
         self.names.clear();
@@ -162,7 +158,7 @@ impl Local {
 
     /// Read new and changed files, a few at a time.
     fn read_all(&self, entries: &Entries, unread: &[(String, Stamp)]) -> Vec<Result<String>> {
-        let read = |(key, stamp): &(String, Stamp)| md5_steady(&self.root.join(&entries[key].rel), *stamp);
+        let read = |(key, stamp): &(String, Stamp)| md5_steady(&place(&self.root, &entries[key].rel), *stamp);
         let threads = std::thread::available_parallelism().map_or(1, usize::from).min(READERS).min(unread.len() / 8);
         if threads < 2 {
             return unread.iter().map(read).collect();
@@ -202,7 +198,7 @@ impl Local {
     fn visit(&mut self, prefix: &str, key_prefix: &str, patterns: &[String], known: &HashMap<Stamp, String>,
              scan: &mut Scan, unread: &mut Vec<(String, Stamp)>) -> Result<()> {
         check_stop()?;
-        let folder = self.root.join(prefix);
+        let folder = place(&self.root, prefix);
         let listing = fs::read_dir(&folder).and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect());
         let mut names: Vec<std::ffi::OsString> = match listing {
             Ok(names) => names,
@@ -240,20 +236,21 @@ impl Local {
                 scan.held.insert(key, "local names differ only by letter case".into());
                 continue;
             }
-            let meta = match folder.join(name).symlink_metadata() {
-                Ok(meta) => meta,
+            let path = folder.join(name);
+            // On Windows, all that is not in the listing has to be asked of the file itself.
+            let (meta, stamp) = match path.symlink_metadata().and_then(|m| Ok((stamp(&path, &m)?, m))) {
+                Ok((stamp, meta)) => (meta, stamp),
                 Err(e) => {
                     self.unusable(&key, &rel, e.into(), scan)?;
                     continue;
                 }
             };
             if meta.is_dir() {
-                scan.entries.insert(key.clone(), Entry { ino: meta.ino(), ..Entry::dir(rel.as_str()) });
+                scan.entries.insert(key.clone(), Entry { ino: stamp.1, ..Entry::dir(rel.as_str()) });
                 self.visit(&rel, &key, patterns, known, scan, unread)?;
             } else if !meta.is_file() {
                 self.unusable(&key, &rel, special(&meta), scan)?;
             } else {
-                let stamp = stamp(&meta);
                 let md5 = match known.get(&stamp) {
                     Some(md5) => {
                         self.hashes.insert(stamp, md5.clone());
@@ -268,7 +265,7 @@ impl Local {
                         String::new()
                     }
                 };
-                scan.entries.insert(key, Entry { ino: meta.ino(), size: meta.size(), ..Entry::file(rel, md5) });
+                scan.entries.insert(key, Entry { ino: stamp.1, size: stamp.2, ..Entry::file(rel, md5) });
             }
         }
         Ok(())
@@ -289,8 +286,8 @@ impl Local {
 
     fn recovery_path(&self, rel: &str) -> Result<PathBuf> {
         let batch = format!("{}-{}", Clock::now().format("%Y%m%d-%H%M%S"), random_hex(4)?);
-        let target = self.recovery.join(batch).join(rel);
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(target.parent().unwrap())?;
+        let target = place(&self.recovery.join(batch), rel);
+        system::private_folder(target.parent().unwrap())?;
         Ok(target)
     }
 
@@ -298,17 +295,16 @@ impl Local {
     pub fn replace_file(&mut self, rel: &str, download: NamedTempFile, old: Option<&Entry>) -> Result<Entry> {
         let path = self.path(rel)?;
         self.expect(old, rel)?;
-        let mode = if old.is_some() {
+        if old.is_some() {
             fs::copy(&path, self.recovery_path(rel)?)?;
-            fs::metadata(&path)?.permissions().mode() & 0o7777
-        } else {
-            // The process umask can only be read by setting it.
-            let umask = unsafe { libc::umask(0o077) };
-            unsafe { libc::umask(umask) };
-            0o666 & !u32::from(umask)
-        };
-        fs::set_permissions(download.path(), fs::Permissions::from_mode(mode))?;
-        download.persist(&path).map_err(|e| e.error)?;
+        }
+        system::permit(download.path(), old.map(|_| path.as_path()))?;
+        let protected = old.and_then(|_| system::unprotect(&path));
+        let done = system::put(download, &path);
+        if let Some(as_before) = protected {
+            let _ = fs::set_permissions(&path, as_before);
+        }
+        done?;
         self.look(rel)?.ok_or_else(|| Error::changed("local file disappeared"))
     }
 
@@ -317,7 +313,7 @@ impl Local {
         self.expect(Some(entry), &entry.rel)?;
         if entry.kind == Kind::File {
             let target = self.recovery_path(&entry.rel)?;
-            return match fs::rename(&path, &target) {
+            return match patiently(|| fs::rename(&path, &target)) {
                 Err(e) if e.kind() == ErrorKind::CrossesDevices => {
                     fs::copy(&path, &target)?;
                     Ok(fs::remove_file(&path)?)
@@ -330,19 +326,20 @@ impl Local {
             return Err(Error::item("folder kept: it still contains local files that are not synced"));
         }
         for name in names {
-            fs::remove_file(path.join(name))?;
+            patiently(|| fs::remove_file(path.join(&name)))?;
         }
-        Ok(fs::remove_dir(&path)?)
+        Ok(patiently(|| fs::remove_dir(&path))?)
     }
 
     pub fn rename(&self, old_rel: &str, new_rel: &str) -> Result<()> {
         let (source, target) = (self.path(old_rel)?, self.path(new_rel)?);
-        let from = source.symlink_metadata()?;
+        let which = |path: &Path| path.symlink_metadata().and_then(|m| stamp(path, &m)).map(|s| (s.0, s.1));
+        let from = which(&source)?;
         // On a case-insensitive disk the "other" name can be the same file.
-        if target.symlink_metadata().is_ok_and(|to| (to.dev(), to.ino()) != (from.dev(), from.ino())) {
+        if which(&target).is_ok_and(|to| to != from) {
             return Err(Error::changed("local destination appeared"));
         }
-        Ok(fs::rename(source, target)?)
+        Ok(patiently(|| fs::rename(&source, &target))?)
     }
 
     pub fn mkdir(&mut self, rel: &str) -> Result<Entry> {

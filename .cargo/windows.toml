@@ -1,0 +1,8 @@
+# For building on Windows; build-windows.cmd uses this.
+[build]
+rustc-wrapper = "" # the script in config.toml needs a Unix shell
+
+# Put what Microsoft's C library would need into gdmon.exe, so that it runs on any
+# Windows computer without installing anything first.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -3,11 +3,17 @@
 use crate::config::Direction;
 use crate::error::Result;
 use crate::paths::{key_of, keys_under, rekey, Entries, Entry, Kind};
+use crate::system::private;
 use rusqlite::{params, Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// The file with the state.
+pub const STATE: &str = "state.sqlite3";
 
 /// Longest time that finished work may wait to be written.
 const BURST: Duration = Duration::from_millis(250);
@@ -51,6 +57,53 @@ fn load_directions(conn: &Connection) -> rusqlite::Result<(Direction, HashMap<St
     let rows = query.query_map([], |row| Ok((row.get(0)?, Direction::named(&row.get::<_, String>(1)?).unwrap_or_default())))?;
     let mut asked: HashMap<String, Direction> = rows.collect::<rusqlite::Result<_>>()?;
     Ok((asked.remove("").unwrap_or_default(), asked))
+}
+
+fn differs(last: &str, now: &str) -> bool {
+    !last.is_empty() && last != now
+}
+
+/// Remembers what a local folder was last synced with, and keeps two programs from
+/// syncing the same local folder.
+pub struct Target {
+    file: PathBuf,
+}
+
+impl Target {
+    pub fn new(file: PathBuf) -> Target {
+        Target { file }
+    }
+
+    /// Was it synced with something else the last time? What both sides had in common
+    /// before that is out of date: files that are missing now were perhaps deleted
+    /// for the sake of the other one, and must not be deleted here too.
+    pub fn is_new(&self, identity: &str) -> bool {
+        std::fs::read_to_string(&self.file).is_ok_and(|last| differs(&last, identity))
+    }
+
+    /// Start with this one, whose state is in this folder. None if another program syncs
+    /// this local folder. The result must be kept until the end.
+    pub fn begin(&self, identity: &str, state: &Path) -> Result<Option<File>> {
+        let mut file = private(File::options().read(true).write(true).create(true).truncate(false)).open(&self.file)?;
+        if file.try_lock().is_err() {
+            return Ok(None);
+        }
+        // Through this file, because Windows lets nobody else read it now.
+        let mut last = String::new();
+        if file.read_to_string(&mut last).is_ok() && differs(&last, identity) {
+            for name in [STATE, "state.sqlite3-journal"] {
+                match std::fs::remove_file(state.join(name)) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+        // Only now: if we are stopped before this, it is done again.
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(identity.as_bytes())?;
+        Ok(Some(file))
+    }
 }
 
 impl State {
@@ -187,6 +240,23 @@ fn python_json(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn another_target_begins_anew() {
+        let home = tempfile::tempdir().unwrap();
+        let (target, state) = (Target::new(home.path().join("x.target")), home.path().join(STATE));
+        for (identity, new) in [("a", false), ("a", false), ("b", true), ("a", true), ("a", false)] {
+            std::fs::write(&state, "x").unwrap();
+            assert_eq!(target.is_new(identity), new, "{identity}");
+            let held = target.begin(identity, home.path()).unwrap().unwrap();
+            assert_eq!(state.exists(), !new);
+            assert!(!target.is_new(identity) && target.begin("c", home.path()).unwrap().is_none(), "one at a time");
+            drop(held);
+            assert!(!target.is_new(identity), "the one that was refused changed nothing");
+        }
+    }
+
     #[test]
     fn identity_matches_python() {
         // hashlib.sha256(json.dumps([root, folder, user]).encode()).hexdigest()[:24]

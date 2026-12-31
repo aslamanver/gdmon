@@ -3,8 +3,8 @@
 //! folder. This hides it from plain view; it cannot stop a determined person.
 
 use serde_json::{json, Value};
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 fn main() {
@@ -20,7 +20,7 @@ fn main() {
         Err(e) => panic!("cannot read credentials.json: {e}"),
     };
     let mut pad = vec![0; plain.len()];
-    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut pad)).expect("random data");
+    getrandom::fill(&mut pad).expect("random data");
     let mixed: Vec<u8> = plain.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
     let out = std::env::var("OUT_DIR").unwrap();
     fs::write(Path::new(&out).join("client.pad"), pad).unwrap();

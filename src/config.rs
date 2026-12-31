@@ -3,9 +3,9 @@
 
 use crate::error::{Error, Result};
 use crate::paths::{temp_file, IGNORE_FILE};
+use crate::system;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = ".drive";
@@ -56,6 +56,8 @@ impl Direction {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
+    /// The email address of the Google account, or empty if none was chosen yet.
+    pub account: String,
     pub folder_id: String,
     pub parallel: Option<u8>,
     pub interval: Option<f64>,
@@ -80,14 +82,17 @@ impl Config {
         let path = root.join(FILE);
         let text = fs::read_to_string(&path).map_err(|e| match e.kind() {
             ErrorKind::NotFound => Error::fatal("This folder is not set up yet.\nRun gdmon --setup to set it up."),
-            _ => Error::fatal(format!("cannot read {}: {e}", path.display())),
+            _ => Error::fatal(format!("cannot read {}: {e}", show(&path))),
         })?;
-        parse(&text).map_err(|e| Error::fatal(format!("{}: {e}", path.display())))
+        parse(&text).map_err(|e| Error::fatal(format!("{}: {e}", show(&path))))
     }
 }
 
 /// A new .drive file.
-const TEMPLATE: &str = r##"# Google Drive folder ID (required)
+const TEMPLATE: &str = r##"# Google account. Run gdmon --setup to change it, because the Drive folder belongs to it
+account =
+
+# Google Drive folder ID (required)
 folder_id =
 
 # Which way to sync: both, upload (never changes local files) or download (never changes Drive) (default: both)
@@ -105,9 +110,13 @@ folder_id =
 # Days to keep deleted or replaced files, 0 = forever (default: 3)
 # recovery_days = 3
 
-# More files and folders to skip, like "name" or "*.log"; "!name" syncs it anyway (default: only --ignore and .driveignore)
+# More files and folders to ignore, like "name" or "*.log"; "!name" syncs it anyway (default: only --ignore and .driveignore)
 # ignore = [".env", ".env.*", "credentials.json", ".git", "node_modules", ".venv", ".next", ".turbo", ".DS_Store", "._*"]
 "##;
+
+pub fn exists(root: &Path) -> bool {
+    root.join(FILE).symlink_metadata().is_ok()
+}
 
 fn read_or_new(root: &Path) -> Result<String> {
     match fs::read_to_string(root.join(FILE)) {
@@ -152,17 +161,27 @@ fn with_setting(text: &str, name: &str, value: Option<&str>) -> String {
             return new;
         }
     }
+    if name == "account" {
+        // The first thing to know about a folder.
+        let (mark, rest) = text.strip_prefix('\u{feff}').map_or(("", text), |rest| ("\u{feff}", rest));
+        return format!("{mark}account = {value}\n{rest}");
+    }
     let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
     format!("{text}{gap}{name} = {value}\n")
 }
 
-/// The settings so far, with an empty folder ID if there is none. An error if
-/// something other than the folder ID is wrong.
+/// The settings so far, with an empty account or folder ID if there is none. An error if
+/// something other than these two is wrong.
 pub fn saved(root: &Path) -> Result<Config> {
     let text = read_or_new(root)?;
-    let config = parse(&with_setting(&text, "folder_id", Some("any"))).map_err(|e| Error::fatal(format!("{FILE}: {e}")))?;
-    let folder_id = text.lines().find_map(|line| value_of(line, "folder_id")).unwrap_or_default().into();
-    Ok(Config { folder_id, ..config })
+    let find = |name| text.lines().find_map(|line| value_of(line, name)).unwrap_or_default();
+    let account = Some(find("account")).filter(|account| is_email(account)).unwrap_or_default().to_string();
+    let mut plain = with_setting(&text, "folder_id", Some("any"));
+    if account.is_empty() && !find("account").is_empty() {
+        plain = with_setting(&plain, "account", Some("")); // setup asks for it anyway
+    }
+    let config = parse(&plain).map_err(|e| Error::fatal(format!("{FILE}: {e}")))?;
+    Ok(Config { account, folder_id: find("folder_id").into(), ..config })
 }
 
 /// Change these settings. None switches one off.
@@ -171,9 +190,9 @@ pub fn save(root: &Path, changes: &[(&str, Option<String>)]) -> Result<()> {
     write_settings(root, &text)
 }
 
-/// A new file, as after the first setup, for the same Drive folder.
-pub fn reset(root: &Path, folder_id: &str) -> Result<()> {
-    write_settings(root, &with_setting(TEMPLATE, "folder_id", Some(folder_id)))
+/// A new file, as after the first setup, for the same account and Drive folder.
+pub fn reset(root: &Path, account: &str, folder_id: &str) -> Result<()> {
+    write_settings(root, &with_setting(&with_setting(TEMPLATE, "account", Some(account)), "folder_id", Some(folder_id)))
 }
 
 fn write_settings(root: &Path, text: &str) -> Result<()> {
@@ -185,7 +204,7 @@ fn write_settings(root: &Path, text: &str) -> Result<()> {
 
 /// A new .driveignore file.
 pub const RULES: &str = "\
-# Files and folders to skip, one name or pattern per line; \"!name\" syncs it anyway
+# Files and folders to ignore, one name or pattern per line; \"!name\" syncs it anyway
 
 # Secrets and logins
 .env
@@ -215,14 +234,13 @@ pub fn create_rules(root: &Path) -> Result<bool> {
 
 /// Write a file in one step: it is never half written. False if it exists and must not be replaced.
 fn write_whole(path: &Path, text: &str, replace: bool) -> Result<bool> {
-    let failed = |e: std::io::Error| Error::fatal(format!("cannot save {}: {e}", path.display()));
+    let failed = |e: std::io::Error| Error::fatal(format!("cannot save {}: {e}", show(path)));
     let mut file = temp_file(path.parent().unwrap_or(path)).map_err(failed)?;
     file.write_all(text.as_bytes()).map_err(failed)?;
-    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode());
-    file.as_file().set_permissions(fs::Permissions::from_mode(mode)).map_err(failed)?;
+    system::permit_settings(file.as_file(), path).map_err(failed)?;
     file.as_file().sync_all().map_err(failed)?;
     if replace {
-        return file.persist(path).map(|_| true).map_err(|e| failed(e.error));
+        return system::put(file, path).map(|_| true).map_err(failed);
     }
     match file.persist_noclobber(path) {
         Ok(_) => Ok(true),
@@ -236,9 +254,14 @@ pub fn short(path: &Path) -> String {
     let home = std::env::home_dir().and_then(|h| h.canonicalize().ok());
     match home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => show(path),
     }
+}
+
+/// The whole path, for a message.
+pub fn show(path: &Path) -> String {
+    system::plain(&path.display().to_string()).to_string()
 }
 
 /// Where the login files and the sync state are kept, inside the user's home
@@ -247,7 +270,7 @@ const HOME: &str = ".gdmon";
 
 /// The home folder (~) is looked up when the app runs, so that no user name is
 /// built into it.
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     std::env::home_dir().filter(|h| h.is_absolute()).expect("this user has no home folder").join(HOME)
 }
 
@@ -256,14 +279,9 @@ pub fn credentials() -> PathBuf {
     home().join("credentials.json")
 }
 
-/// Saved Google login.
-pub fn token() -> PathBuf {
-    home().join("token.json")
-}
-
-/// Why Google refused requests, for the current run.
-pub fn limits_log() -> PathBuf {
-    home().join("google-limits.log")
+/// Why Google refused requests: a file for each synced folder, about its last run.
+pub fn logs() -> PathBuf {
+    home().join("logs")
 }
 
 /// Sync state and recovery copies.
@@ -308,6 +326,12 @@ pub fn is_id(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
 }
 
+/// Could this be an email address?
+pub fn is_email(text: &str) -> bool {
+    text.split_once('@').is_some_and(|(name, place)| !name.is_empty() && !place.is_empty())
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control() || "\"',#".contains(c))
+}
+
 /// One "name = value" per line; lines starting with # are comments.
 fn parse(text: &str) -> std::result::Result<Config, String> {
     let (mut config, mut seen) = (Config::default(), Vec::new());
@@ -330,6 +354,12 @@ fn parse(text: &str) -> std::result::Result<Config, String> {
                     return Err(at("folder_id must be a Drive folder ID, not a URL. Run gdmon --setup to choose the folder"));
                 }
                 config.folder_id = value.into();
+            }
+            "account" => {
+                if !value.is_empty() && !is_email(value) {
+                    return Err(at("account must be the email address of a Google account. Run gdmon --setup to choose it"));
+                }
+                config.account = value.into();
             }
             "parallel" => {
                 let n = value.parse().ok().filter(|n| (1..=MAX_PARALLEL).contains(n));
@@ -431,10 +461,12 @@ mod tests {
             ("folder_id = https://x/y\n", "folder_id = new-1\n"),
         ] {
             fs::write(&path, before).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
             save(root, &folder("new-1")).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), after);
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
             assert_eq!(saved(root).unwrap().folder_id, "new-1");
         }
         // Another mistake in the file: say so and leave it alone.
@@ -460,16 +492,38 @@ mod tests {
         }
         // All of them in a new file: every example is used, nothing is added.
         let home = tempfile::tempdir().unwrap();
-        let values = [("folder_id", "a"), ("direction", "upload"), ("deletions", "always"), ("parallel", "16"), ("interval", "1.5"), ("recovery_days", "0")];
+        let values = [("account", "me@x.com"), ("folder_id", "a"), ("direction", "upload"), ("deletions", "always"), ("parallel", "16"), ("interval", "1.5"), ("recovery_days", "0")];
         save(home.path(), &values.map(|(name, value)| (name, Some(value.to_string())))).unwrap();
         let text = fs::read_to_string(home.path().join(FILE)).unwrap();
         assert_eq!(text.lines().count(), TEMPLATE.lines().count());
         assert_eq!(Config::load(home.path()).unwrap(), Config {
-            folder_id: "a".into(), parallel: Some(16), interval: Some(1.5), direction: Some(Direction::Upload),
+            account: "me@x.com".into(), folder_id: "a".into(), parallel: Some(16), interval: Some(1.5), direction: Some(Direction::Upload),
             deletions: Some(Deletions::Always), recovery_days: Some(0), ignore: vec![],
         });
-        reset(home.path(), "b").unwrap();
-        assert_eq!(fs::read_to_string(home.path().join(FILE)).unwrap(), TEMPLATE.replace("folder_id =", "folder_id = b"));
+        reset(home.path(), "me@x.com", "b").unwrap();
+        assert_eq!(fs::read_to_string(home.path().join(FILE)).unwrap(), TEMPLATE.replace("folder_id =", "folder_id = b").replace("account =", "account = me@x.com"));
+    }
+
+    #[test]
+    fn the_account_is_an_email_address() {
+        let home = tempfile::tempdir().unwrap();
+        let (root, path) = (home.path(), home.path().join(FILE));
+        for (text, account) in [("folder_id = a", ""), ("account =\nfolder_id = a", ""), ("account = Me.b+c@x.co\nfolder_id = a", "Me.b+c@x.co")] {
+            assert_eq!(parse(text).unwrap().account, account);
+            fs::write(&path, text).unwrap();
+            assert_eq!(saved(root).unwrap(), Config { account: account.into(), folder_id: "a".into(), ..Config::default() });
+        }
+        for wrong in ["me", "@x", "me@", "a b@x", "a@x, b@x", "\"a@x\""] {
+            let text = format!("folder_id = a\naccount = {wrong}\n");
+            assert!(parse(&text).unwrap_err().starts_with("line 2: account must be"), "{wrong}");
+            fs::write(&path, &text).unwrap();
+            assert_eq!(saved(root).unwrap().account, "", "setup asks for it");
+            save(root, &[("account", Some("me@x.com".into()))]).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "folder_id = a\naccount = me@x.com\n");
+        }
+        for (before, after) in [("# mine\nfolder_id = a\n", "account = me@x.com\n# mine\nfolder_id = a\n"), ("\u{feff}folder_id = a\n", "\u{feff}account = me@x.com\nfolder_id = a\n")] {
+            assert_eq!(with_setting(before, "account", Some("me@x.com")), after, "on top if it is new");
+        }
     }
 
     #[test]
@@ -485,7 +539,10 @@ mod tests {
         assert!(!create_rules(home.path()).unwrap());
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
         fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("nowhere", &path).unwrap();
         assert!(has_rules(home.path()) && !create_rules(home.path()).unwrap());
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1, "nothing left behind");
     }
@@ -494,9 +551,9 @@ mod tests {
     fn shortens_the_home_folder() {
         let home = std::env::home_dir().unwrap().canonicalize().unwrap();
         assert_eq!(short(&home), "~");
-        assert_eq!(short(&home.join("a/b")), "~/a/b");
+        assert_eq!(short(&home.join("a").join("b")), if cfg!(windows) { r"~\a\b" } else { "~/a/b" });
         assert_eq!(short(Path::new("/tmp/x")), "/tmp/x");
-        assert_eq!(short(&PathBuf::from(format!("{}-other", home.display()))), format!("{}-other", home.display()));
+        assert_eq!(short(&PathBuf::from(format!("{}-other", home.display()))), format!("{}-other", show(&home)));
     }
 
     #[test]

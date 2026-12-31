@@ -1,0 +1,266 @@
+//! macOS and Linux.
+
+use super::Stamp;
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::io::{Error, ErrorKind, Result};
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+// Files
+
+pub fn stamp(_: &Path, m: &Metadata) -> Result<Stamp> {
+    Ok((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()))
+}
+
+/// The place of this item in the folder. The parts of `rel` are separated by "/".
+pub fn place(root: &Path, rel: &str) -> PathBuf {
+    root.join(rel)
+}
+
+/// The other way round: what is between the folder and this path.
+pub fn rel(path: &str) -> std::borrow::Cow<'_, str> {
+    path.into()
+}
+
+/// A path as people know it.
+pub fn plain(path: &str) -> &str {
+    path
+}
+
+/// Does this error say that another program is using the file?
+pub fn in_use(_: &Error) -> bool {
+    false
+}
+
+/// Is this only the news that something inside a folder has changed, which is told
+/// separately anyway?
+pub fn only_folders(_: &notify::Event) -> bool {
+    false
+}
+
+/// Can no file here have this name?
+pub fn bad_name(_: &str) -> bool {
+    false
+}
+
+/// Create a folder, and those above it, that only this user can open.
+pub fn private_folder(path: &Path) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// If the file is created, only this user can open it.
+pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
+    options.mode(0o600)
+}
+
+/// Let the new file be opened by the same people as the one it replaces, or else as usual.
+pub fn permit(new: &Path, old: Option<&Path>) -> Result<()> {
+    let mode = if let Some(old) = old {
+        fs::metadata(old)?.permissions().mode() & 0o7777
+    } else {
+        // The process umask can only be read by setting it.
+        let umask = unsafe { libc::umask(0o077) };
+        unsafe { libc::umask(umask) };
+        0o666 & !u32::from(umask)
+    };
+    fs::set_permissions(new, Permissions::from_mode(mode))
+}
+
+/// The same for a file with settings, which anyone may read unless it was different before.
+pub fn permit_settings(new: &File, old: &Path) -> Result<()> {
+    let mode = fs::metadata(old).map_or(0o644, |m| m.permissions().mode());
+    new.set_permissions(Permissions::from_mode(mode))
+}
+
+/// Here a file that must not be written can be replaced all the same.
+pub fn unprotect(_: &Path) -> Option<Permissions> {
+    None
+}
+
+// Programs
+
+/// Whether there is no program with this number any more.
+pub fn has_ended(id: u32) -> bool {
+    // Signal 0 only asks whether there is such a program.
+    libc::pid_t::try_from(id).is_ok_and(|id| id > 0
+        && unsafe { libc::kill(id, 0) } != 0 && Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+}
+
+/// Each transfer needs a connection and a file, and macOS allows only 256 of
+/// both together unless a program asks for more.
+pub fn allow_open_files(wanted: u32) {
+    unsafe {
+        let (wanted, mut limit): (libc::rlim_t, libc::rlimit) = (wanted.into(), std::mem::zeroed());
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted.min(limit.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
+/// Become this other program. Returns only if that fails.
+pub fn replace_with(mut command: Command) -> Error {
+    std::os::unix::process::CommandExt::exec(&mut command)
+}
+
+fn opener() -> Command {
+    Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+}
+
+pub fn open_browser(url: &str) {
+    let _ = opener().arg(url).status();
+}
+
+/// Open a file in the usual text editor, which has a window of its own.
+pub fn open_in_editor(path: &Path) -> bool {
+    let mut command = opener();
+    if cfg!(target_os = "macos") {
+        command.arg("-t");
+    }
+    command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// An ID that stays the same on this computer, if it has one.
+#[cfg(target_os = "macos")]
+pub fn computer() -> Option<Vec<u8>> {
+    let mut id = vec![0u8; 16];
+    let wait = libc::timespec { tv_sec: 5, tv_nsec: 0 };
+    (unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) } == 0 && id.iter().any(|b| *b != 0)).then_some(id)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn computer() -> Option<Vec<u8>> {
+    let id = fs::read_to_string("/etc/machine-id").ok()?.trim().to_string();
+    (id.len() >= 32).then(|| id.into_bytes())
+}
+
+// Connections
+
+pub type Socket = RawFd;
+
+pub fn socket(stream: &TcpStream) -> Socket {
+    stream.as_raw_fd()
+}
+
+/// How many of the bytes written so far the other side has not received yet.
+pub fn unsent(socket: Socket, _written: u64) -> u64 {
+    let mut bytes: libc::c_int = 0;
+    #[cfg(target_vendor = "apple")]
+    let result = unsafe {
+        let mut size = std::mem::size_of_val(&bytes) as libc::socklen_t;
+        libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut bytes).cast(), &mut size)
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let result = unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &mut bytes) };
+    if result == 0 { bytes.max(0) as u64 } else { 0 }
+}
+
+/// Is there something to read, after waiting this long for it?
+pub fn readable(socket: Socket, wait: Duration) -> Result<bool> {
+    ready(socket, wait)
+}
+
+fn ready(file: RawFd, wait: Duration) -> Result<bool> {
+    let mut wanted = libc::pollfd { fd: file, events: libc::POLLIN, revents: 0 };
+    match unsafe { libc::poll(&mut wanted, 1, wait.as_millis().max(1) as i32) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => match Error::last_os_error() {
+            error if error.kind() == ErrorKind::Interrupted => Ok(false),
+            error => Err(error),
+        },
+    }
+}
+
+/// From now on writing gives up after this time.
+pub fn begin_writing(stream: &TcpStream, wait: Duration) -> Result<()> {
+    stream.set_write_timeout(Some(wait))
+}
+
+/// After it gave up: can it go on at once? It has already waited.
+pub fn writable(_: Socket, _: Duration) -> Result<bool> {
+    Ok(false)
+}
+
+pub fn end_writing(_: &TcpStream) -> Result<()> {
+    Ok(())
+}
+
+// The terminal
+
+/// How the keyboard was set.
+pub type Keyboard = libc::termios;
+
+/// Columns and rows.
+pub fn terminal_size() -> Option<(usize, usize)> {
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+    known.then(|| (size.ws_col.into(), size.ws_row.into()))
+}
+
+/// Does the terminal understand how to draw over what is there?
+pub fn can_draw() -> bool {
+    std::env::var_os("TERM").is_some_and(|t| t != "dumb")
+}
+
+/// Is this the program that the terminal belongs to at the moment?
+pub fn in_front() -> bool {
+    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+}
+
+/// Drop what was typed or scrolled meanwhile.
+pub fn forget_typed() {
+    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+}
+
+/// Also forgets the keys that were pressed meanwhile.
+pub fn restore(keyboard: &Keyboard) {
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, keyboard) };
+}
+
+/// Do not show the keys that are pressed. Ctrl+C still works; Ctrl+Z does not,
+/// because it would leave the shell in our window.
+pub fn quiet_keyboard(lines: bool) -> Option<Keyboard> {
+    let mut before: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut before) } != 0 {
+        return None;
+    }
+    let mut quiet = before;
+    quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    if !lines {
+        quiet.c_lflag &= !libc::ICANON;
+    }
+    // No beeps when a lot is scrolled at once.
+    quiet.c_iflag &= !libc::IMAXBEL;
+    quiet.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+    #[cfg(target_os = "macos")]
+    {
+        quiet.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+    }
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) };
+    Some(before)
+}
+
+/// Add what was typed, after waiting this long for it. None if the terminal is gone,
+/// and false if nothing was typed.
+pub fn typed(found: &mut Vec<u8>, wait: Duration) -> Result<Option<bool>> {
+    if !ready(libc::STDIN_FILENO, wait).unwrap_or(false) {
+        return Ok(Some(false));
+    }
+    let mut buffer = [0u8; 256];
+    match unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) } {
+        n if n > 0 => found.extend_from_slice(&buffer[..n as usize]),
+        0 => return Ok(None),
+        _ => {
+            let error = Error::last_os_error();
+            if error.kind() != ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    Ok(Some(true))
+}

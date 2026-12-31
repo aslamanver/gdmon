@@ -149,7 +149,7 @@ fn only_the_refused_request_waits() {
     let slow = r#"{"error":{"message":"Slow down.","errors":[{"reason":"userRateLimitExceeded"}]}}"#;
     let (mut drive, server) = serve(vec![reply("403 No", "", slow), ok(FILE), ok(FILE), ok(FILE)]);
     let dir = tempfile::tempdir().unwrap();
-    (drive.pause, drive.log) = (Duration::from_millis(800), Some(dir.path().join("log")));
+    (drive.pause, drive.log) = (Duration::from_millis(800), Some((dir.path().join("log"), "Local folder: /x\n".into())));
     let begun = std::time::Instant::now();
     std::thread::scope(|s| {
         let refused = s.spawn(|| { drive.get("f1").unwrap(); begun.elapsed() });
@@ -162,8 +162,59 @@ fn only_the_refused_request_waits() {
         assert!(refused.join().unwrap() >= Duration::from_millis(800));
     });
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.starts_with("Local folder: /x\n\n2"), "{log}");
     assert!(log.contains("GET: 1 refused") && log.contains("403 userRateLimitExceeded: Slow down."), "{log}");
     server.join().unwrap();
+}
+
+/// Not only once Drive has confirmed them, which takes minutes on a slow line.
+#[test]
+fn bytes_are_counted_while_they_are_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    for size in [4 << 20, 12 << 20] {
+        let large = size > 5 << 20;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut drive = HttpDrive::with_base(Auth::fixed("secret"), &base);
+        (drive.chunk, drive.patience) = (16 << 20, Duration::from_secs(5));
+        std::fs::write(dir.path().join("f"), vec![b'x'; size]).unwrap();
+        let mut progress = Progress::new(Box::new(|_| ()), Box::new(|| (80, 24)));
+        let file = progress.start("k", "f", size as u64);
+        assert_eq!(file.is_some(), large);
+        std::thread::scope(|s| {
+            let upload = s.spawn(|| {
+                carry(file.clone());
+                drive.create_file("f1", &dir.path().join("f"), "f", "p").unwrap()
+            });
+            let accept = || {
+                let (stream, _) = listener.accept().unwrap();
+                let (mut reader, mut headers) = (BufReader::new(stream), String::new());
+                while !headers.ends_with("\r\n\r\n") {
+                    reader.read_line(&mut headers).unwrap();
+                }
+                let headers = headers.to_lowercase();
+                assert!(!headers.contains("transfer-encoding"), "{headers}");
+                let length = headers.split("\ncontent-length: ").nth(1).unwrap().lines().next().unwrap();
+                (reader, vec![0; length.parse().unwrap()])
+            };
+            if large {
+                let (mut reader, mut body) = accept();
+                reader.read_exact(&mut body).unwrap();
+                reader.get_mut().write_all(reply("200 OK", &format!("Location: {base}/s\r\n"), "").as_bytes()).unwrap();
+            }
+            let (mut reader, mut body) = accept();
+            let half = body.len() / 2;
+            reader.read_exact(&mut body[..half]).unwrap();
+            let mood = drive.mood();
+            assert!(mood.sent as usize >= half && drive.mood().unanswered as usize >= if large { 0 } else { half });
+            assert!(file.as_ref().is_none_or(|f| f.done() as usize >= half), "the bar goes on");
+            reader.read_exact(&mut body[half..]).unwrap();
+            reader.get_mut().write_all(ok(FILE).as_bytes()).unwrap();
+            assert_eq!(upload.join().unwrap().id, "f1");
+            assert_eq!(body.iter().filter(|b| **b == b'x').count() / 1000, size / 1000, "all of it arrives");
+            assert_eq!(drive.mood().unanswered, 0);
+        });
+    }
 }
 
 /// A connection that is used again and then dies without a word.
@@ -286,7 +337,7 @@ fn large_upload_resumes_where_drive_left_off() {
     carry(followed.clone());
     assert_eq!(drive.update_content("f1", &path).unwrap().id, "f1");
     carry(None);
-    assert_eq!(followed.unwrap().done(), 9 * mb as u64, "progress follows what Drive confirmed");
+    assert_eq!(followed.unwrap().done(), 10 * mb as u64, "what was sent twice counts once");
     let seen = server.join().unwrap();
     assert!(seen[0].line.starts_with("PATCH /upload/drive/v3/files/f1?"));
     assert!(seen[3].headers.contains(&format!("content-range: bytes */{}", data.len())));

@@ -2,17 +2,19 @@
 
 use crate::auth::Auth;
 use crate::config::MAX_PARALLEL;
-use crate::pace::Pace;
-use crate::progress::{moved, Mood, LARGE};
-use crate::error::{check_stop, Error, Result};
+use crate::pace::{Flow, Pace};
+use crate::progress::{moved, moving, Mood, LARGE};
+use crate::error::{check_stop, lock, Error, Result};
+use crate::queue::Lines;
+use crate::system::private;
 use crate::paths::random_hex;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const FOLDER: &str = "application/vnd.google-apps.folder";
@@ -23,6 +25,8 @@ const RETRIES: u32 = 3;
 const LIMIT_RETRIES: u32 = 8;
 /// The lane for pieces of large files.
 const PIECES: usize = 2;
+/// A download that received nothing for this long before it ran out of time.
+const SILENT: Duration = Duration::from_secs(5);
 /// Upload sessions to try for one large file.
 const SESSIONS: u32 = 4;
 /// Time between lines in the log of refusals.
@@ -119,6 +123,10 @@ pub trait Drive: Send + Sync {
     fn useful(&self) -> usize {
         usize::MAX
     }
+    /// How many bytes of files to upload at once are of any use at the moment.
+    fn room(&self) -> u64 {
+        u64::MAX
+    }
     /// Whether Drive limits our speed, and how long it has refused everything.
     fn mood(&self) -> Mood {
         Mood::default()
@@ -143,14 +151,11 @@ struct Refusals {
     written: Option<Instant>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 pub struct HttpDrive {
     auth: Auth,
     /// Keeps connections open. The number changes with each new one.
     agent: Mutex<(u64, ureq::Agent)>,
+    lines: Arc<Lines>,
     base: String,
     /// IDs for new items, reserved in advance.
     ids: Mutex<Vec<String>>,
@@ -159,8 +164,11 @@ pub struct HttpDrive {
     /// Bytes of requests sent, and of files received.
     sent: AtomicU64,
     received: AtomicU64,
-    /// Where to write down why Drive refuses requests.
-    pub log: Option<PathBuf>,
+    /// Bytes sent of requests that are not answered yet, except pieces of large files.
+    unanswered: AtomicU64,
+    flow: Mutex<Flow>,
+    /// Where to write down why Drive refuses requests, and what to write above that.
+    pub log: Option<(PathBuf, String)>,
     /// First pause between retries; doubled each time.
     pub pause: Duration,
     /// How long to wait for the reply to a small request.
@@ -171,17 +179,41 @@ pub struct HttpDrive {
 
 type Pairs<'a> = &'a [(&'a str, &'a str)];
 
+/// The body of a request, counted while it is sent.
+struct Counted<'a> {
+    rest: &'a [u8],
+    sent: &'a AtomicU64,
+    /// The bytes of this request, unless it is a piece of a large file.
+    unanswered: Option<(&'a AtomicU64, &'a Cell<u64>)>,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.rest.read(buffer)?;
+        self.sent.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some((all, own)) = self.unanswered {
+            all.fetch_add(n as u64, Ordering::Relaxed);
+            own.set(own.get() + n as u64);
+        } else {
+            moving(n as u64);
+        }
+        Ok(n)
+    }
+}
+
 impl HttpDrive {
     pub fn new(auth: Auth) -> Self {
         Self::with_base(auth, "https://www.googleapis.com")
     }
 
     pub fn with_base(auth: Auth, base: &str) -> Self {
-        HttpDrive { auth, agent: Mutex::new((0, Self::connections())), base: base.into(), ids: Mutex::default(), lanes: Default::default(), sent: AtomicU64::new(0), received: AtomicU64::new(0), log: None, pause: Duration::from_secs(1), patience: Duration::from_secs(30), chunk: 4 << 20 }
+        let lines = Arc::new(Lines::new());
+        HttpDrive { auth, agent: Mutex::new((0, Self::connections(&lines))), lines, base: base.into(), ids: Mutex::default(), lanes: Default::default(), sent: AtomicU64::new(0), received: AtomicU64::new(0), unanswered: AtomicU64::new(0), flow: Mutex::default(), log: None, pause: Duration::from_secs(1), patience: Duration::from_secs(30), chunk: 4 << 20 }
     }
 
-    fn connections() -> ureq::Agent {
+    fn connections(lines: &Arc<Lines>) -> ureq::Agent {
         ureq::AgentBuilder::new()
+            .tls_connector(lines.clone())
             .timeout_connect(Duration::from_secs(30))
             .timeout_read(Duration::from_secs(60))
             .timeout_write(Duration::from_secs(60))
@@ -197,15 +229,20 @@ impl HttpDrive {
     fn reconnect(&self, failed: u64) {
         let mut agent = lock(&self.agent);
         if agent.0 == failed {
-            *agent = (failed + 1, Self::connections());
+            *agent = (failed + 1, Self::connections(&self.lines));
         }
     }
 
-    /// The account's permission ID and email address.
+    /// The permission ID and email address of the account, as saved with its login.
+    pub fn account(&self) -> (String, String) {
+        self.auth.user()
+    }
+
+    /// The account's permission ID and email address, from Google.
     pub fn user(&self) -> Result<(String, String)> {
         let v = self.json("GET", "/drive/v3/about", &[("fields", "user(permissionId,emailAddress)")], None, RETRIES)?;
         let id = v["user"]["permissionId"].as_str().ok_or_else(|| Error::fatal("Drive did not identify the account"))?;
-        Ok((id.into(), v["user"]["emailAddress"].as_str().unwrap_or("Google Drive").into()))
+        Ok((id.into(), v["user"]["emailAddress"].as_str().unwrap_or_default().into()))
     }
 
     fn once(&self, method: &str, url: &str, query: Pairs, headers: Pairs, body: Option<&[u8]>) -> Result<ureq::Response> {
@@ -228,8 +265,16 @@ impl HttpDrive {
             for (k, v) in headers {
                 request = request.set(k, v);
             }
-            let reply = body.map_or_else(|| request.clone().call(), |b| request.clone().send_bytes(b));
-            self.sent.fetch_add(size, Ordering::Relaxed);
+            let own = Cell::new(0);
+            let reply = match body {
+                None => request.call(),
+                Some([]) => request.send_bytes(&[]),
+                // With its length given it is sent as it is, not in chunks.
+                Some(rest) => request.set("Content-Length", &size.to_string()).send(Counted {
+                    rest, sent: &self.sent, unanswered: (method != "PUT").then_some((&self.unanswered, &own)),
+                }),
+            };
+            self.unanswered.fetch_sub(own.get(), Ordering::Relaxed);
             match reply {
                 Err(ureq::Error::Status(401, _)) if !refreshed => {
                     refreshed = true;
@@ -285,7 +330,7 @@ impl HttpDrive {
 
     /// Write down now and then why requests are refused, and at what speed.
     fn note_refusal(&self, lane: &Lane, method: &str, reason: &str) {
-        let Some(path) = &self.log else { return };
+        let Some((path, about)) = &self.log else { return };
         let mut seen = lock(&lane.refusals);
         seen.refused += 1;
         if seen.written.is_some_and(|t| t.elapsed() < LOG_EVERY) {
@@ -295,7 +340,10 @@ impl HttpDrive {
                            chrono::Local::now().format("%F %T"), seen.refused, seen.accepted, lock(&lane.pace).rate());
         *seen = Refusals { written: Some(Instant::now()), ..Refusals::default() };
         // Only for information, so it may fail.
-        let _ = File::options().append(true).create(true).mode(0o600).open(path).and_then(|mut f| f.write_all(line.as_bytes()));
+        let _ = match private(File::options().append(true).create_new(true)).open(path) {
+            Ok(mut file) => file.write_all(format!("{about}\n{line}").as_bytes()),
+            Err(_) => File::options().append(true).open(path).and_then(|mut f| f.write_all(line.as_bytes())),
+        };
     }
 
     fn wait(&self, tries: &mut u32) {
@@ -598,9 +646,20 @@ impl Drive for HttpDrive {
         lock(&changing.pace).useful().saturating_add(changing.resting.load(Ordering::Relaxed))
     }
 
+    fn room(&self) -> u64 {
+        let (now, mut flow) = (Instant::now(), lock(&self.flow));
+        if flow.is_due(now) {
+            flow.measure(now, self.sent.load(Ordering::Relaxed).saturating_sub(self.lines.waiting().0));
+        }
+        flow.room()
+    }
+
     fn mood(&self) -> Mood {
+        // What the system still holds has not been sent.
+        let (waiting, large) = self.lines.waiting();
         let mut mood = Mood {
-            sent: self.sent.load(Ordering::Relaxed), received: self.received.load(Ordering::Relaxed), ..Mood::default()
+            sent: self.sent.load(Ordering::Relaxed).saturating_sub(waiting), received: self.received.load(Ordering::Relaxed),
+            unanswered: self.unanswered.load(Ordering::Relaxed).saturating_sub(waiting - large), ..Mood::default()
         };
         for lane in &self.lanes[..PIECES] {
             let pace = lock(&lane.pace);
@@ -624,18 +683,26 @@ impl Drive for HttpDrive {
             }
             let expected = response.header("Content-Length").and_then(|n| n.parse::<u64>().ok()).map(|n| n + done);
             let mut reader = response.into_reader();
-            let before = done;
+            let number = lock(&self.agent).0;
+            let (before, mut last) = (done, Instant::now());
             let complete = loop {
                 check_stop()?;
                 match reader.read(&mut buffer) {
                     Ok(0) => break expected.is_none_or(|n| n == done),
                     Ok(n) => {
                         out.write_all(&buffer[..n])?;
-                        done += n as u64;
+                        (done, last) = (done + n as u64, Instant::now());
                         moved(done);
                         self.received.fetch_add(n as u64, Ordering::Relaxed);
                     }
-                    Err(_) => break false,
+                    Err(error) => {
+                        // Only slow, and out of time? Otherwise the other connections
+                        // are probably dead as well.
+                        if last.elapsed() >= SILENT || !matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                            self.reconnect(number);
+                        }
+                        break false;
+                    }
                 }
             };
             if complete {
