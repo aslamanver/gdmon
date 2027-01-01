@@ -281,6 +281,10 @@ fn sign_out(color: bool) -> Result<bool> {
 /// Remove the program, and what else the user wants to be gone.
 fn remove(color: bool) -> Result<bool> {
     let found = uninstall::look(&config::home(), system::installed())?;
+    let say = |line: &str| println!("{line}");
+    if !found.asks() {
+        return found.remove(&uninstall::Wanted::default(), false, &say);
+    }
     if !can_ask() {
         return Err(Error::fatal("--uninstall needs a terminal, to choose with the arrow keys"));
     }
@@ -288,7 +292,7 @@ fn remove(color: bool) -> Result<bool> {
         println!("Nothing was changed.");
         return Ok(false);
     };
-    found.remove(&wanted, color && terminal::can_draw(), &|line| println!("{line}"))
+    found.remove(&wanted, color && terminal::can_draw(), &say)
 }
 
 /// Was Esc pressed? Waits a moment for it. The keyboard is quiet at that time.

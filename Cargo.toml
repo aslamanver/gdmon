@@ -1,6 +1,6 @@
 [package]
 name = "gdmon"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "GDMon (Google Drive Monitor): two-way sync between a local folder and a Google Drive folder"
 license = "MIT"

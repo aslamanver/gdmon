@@ -18,6 +18,9 @@ const SAVED: [&str; 7] = ["accounts", "logs", "secret.key", "logins.lock", "toke
 const STATES: &str = "state";
 const RECOVERY: &str = "recovery";
 
+/// What removes the program if Homebrew installed it.
+const BREW: &str = "brew uninstall gdmon";
+
 const CONNECTIONS: &str = "https://myaccount.google.com/connections";
 
 /// What there is to remove.
@@ -25,6 +28,8 @@ const CONNECTIONS: &str = "https://myaccount.google.com/connections";
 pub struct Found {
     home: PathBuf,
     program: PathBuf,
+    /// Homebrew installed the program, and removes it. Only what is saved is for us.
+    brew: bool,
     /// Where the installer added the program to PATH.
     path: Vec<String>,
     /// Other programs are in the same folder, and need it in PATH too.
@@ -131,22 +136,30 @@ fn nothing_runs(home: &Path) -> Result<()> {
                              if known.is_empty() { "." } else { ":" })))
 }
 
+/// Is this, without links, a program that Homebrew installed?
+fn brewed(program: &Path) -> bool {
+    let names: Vec<_> = program.iter().collect();
+    names.windows(2).any(|pair| pair[0] == "Cellar" && pair[1] == "gdmon")
+}
+
 /// See what there is. `program` is where the installer puts it. Changes nothing.
 pub fn look(home: &Path, program: Option<PathBuf>) -> Result<Found> {
     let this = std::env::current_exe()?;
     // One from elsewhere, such as from a package manager, is not for us to delete.
     let program = program.filter(|p| matches!((p.canonicalize(), this.canonicalize()), (Ok(one), Ok(other)) if one == other));
-    let Some(program) = program else {
+    let brew = program.is_none() && this.canonicalize().is_ok_and(|this| brewed(&this));
+    let Some(program) = program.or_else(|| brew.then(|| this.clone())) else {
         return Err(Error::fatal(format!("this GDMon was not installed with install.sh, so remove it the way you installed it. It is here:\n  {}", short(&this))));
     };
     nothing_runs(home)?;
     // What the installer leaves for a moment does not count as another program.
     let other = |path: &PathBuf| !path.file_name().is_some_and(|n| n.to_str().is_some_and(|n| n == ".DS_Store" || n.starts_with(".gdmon-") || n.starts_with("gdmon-old-")));
-    let shared = inside(program.parent().unwrap_or(home))?.iter().any(|path| *path != program && other(path));
+    let shared = !brew && inside(program.parent().unwrap_or(home))?.iter().any(|path| *path != program && other(path));
     let states = inside(&home.join(STATES))?;
     let copies = states.iter().map(|state| count(&state.join(RECOVERY))).fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
     Ok(Found {
-        path: on_path(&program), shared, copies, program,
+        path: if brew { Vec::new() } else { on_path(&program) },
+        brew, shared, copies, program,
         accounts: signed_in(home).unwrap_or_default(),
         saved: !states.is_empty() || SAVED.iter().any(|name| home.join(name).symlink_metadata().is_ok()),
         home: home.into(),
@@ -159,32 +172,47 @@ impl Found {
         format!("{} {} ({})", grouped(files), if files == 1 { "file" } else { "files" }, size(bytes))
     }
 
+    /// Is there something to choose? If not, `remove` may be called right away.
+    pub fn asks(&self) -> bool {
+        !self.brew || self.saved || self.copies.0 > 0
+    }
+
     /// None if the user would rather not. Nothing is removed before all is answered.
     pub fn ask(&self, console: &Console) -> Result<Option<Wanted>> {
         let say = console.say;
-        say("  This removes:");
-        say(&format!("    Program   {}", short(&self.program)));
+        if self.brew {
+            say("  GDMon was installed with Homebrew. This removes only what it has saved on\n  this computer. Homebrew removes the program afterwards.");
+        } else {
+            say("  This removes:");
+            say(&format!("    Program   {}", short(&self.program)));
+        }
         for file in self.path.iter().filter(|_| !self.shared) {
             say(&format!("    PATH      the GDMon entry in {}", short(Path::new(file))));
         }
         say("\n  Your synced files stay on this computer and on Google Drive, and so do\n  the settings in those folders (.drive and .driveignore).");
         let question = format!("Uninstall GDMon {}?", env!("CARGO_PKG_VERSION"));
-        if console.one_of(&question, [("Cancel", "change nothing"), ("Uninstall", "")])? != Some(1) {
+        if !self.brew && console.one_of(&question, [("Cancel", "change nothing"), ("Uninstall", "")])? != Some(1) {
             return Ok(None);
         }
         let mut wanted = Wanted::default();
         if self.saved {
-            (console.clear)();
+            if !self.brew {
+                (console.clear)();
+            }
             if !self.accounts.is_empty() {
+                if self.brew {
+                    say("");
+                }
                 say("  Signed in on this computer:");
                 self.accounts.iter().for_each(|email| say(&format!("    {}", clean(email))));
             }
             let answers = [("Keep them", "if you may install GDMon again"), ("Remove them", "you will have to sign in again")];
-            let Some(at) = console.one_of("Also remove your sign-ins, sync history and logs?", answers)? else { return Ok(None) };
+            let question = if self.brew { "Remove your sign-ins, sync history and logs?" } else { "Also remove your sign-ins, sync history and logs?" };
+            let Some(at) = console.one_of(question, answers)? else { return Ok(None) };
             wanted.saved = at == 1;
         }
         if self.copies.0 > 0 {
-            (console.clear)();
+            if self.brew && !self.saved { say("") } else { (console.clear)() }
             say(&format!("  GDMon still has copies of {} that it deleted or\n  replaced on this computer.", self.copies_text()));
             let place = format!("in {}", short(&self.home.join(STATES)));
             let Some(at) = console.one_of("What should happen to these copies?", [("Keep them", &place), ("Delete them", "this cannot be undone")])? else { return Ok(None) };
@@ -206,10 +234,12 @@ impl Found {
             }
         };
         // The program first: if that fails, nothing else is lost.
-        if let Err(e) = remove_program(&self.program) {
-            return Err(Error::fatal(format!("cannot remove {}: {e}\nNothing was changed.", short(&self.program))));
+        if !self.brew {
+            if let Err(e) = remove_program(&self.program) {
+                return Err(Error::fatal(format!("cannot remove {}: {e}\nNothing was changed.", short(&self.program))));
+            }
+            step(Ok(()), "Program");
         }
-        step(Ok(()), "Program");
         if !self.path.is_empty() {
             if self.shared {
                 say(&format!("{} PATH entry kept, because other programs are in {} too", mark(YELLOW, "·"), short(self.program.parent().unwrap_or(&self.program))));
@@ -234,6 +264,9 @@ impl Found {
         }
         if wanted.saved && !self.accounts.is_empty() {
             say(&format!("\nGDMon can still be listed in your Google account. To remove it there:\n  {CONNECTIONS}"));
+        }
+        if self.brew {
+            say(&format!("\nTo remove the program, run:\n  {BREW}"));
         }
         Ok(well.get())
     }
@@ -261,7 +294,7 @@ mod tests {
 
     fn found(home: &Path) -> Found {
         let states = home.join("state");
-        Found { home: home.into(), program: home.join("bin/gdmon"), path: vec!["/home/.zshrc".into()], shared: false,
+        Found { home: home.into(), program: home.join("bin/gdmon"), brew: false, path: vec!["/home/.zshrc".into()], shared: false,
                 accounts: vec!["a@x.com".into()], saved: states.exists(), copies: count(&states.join("a/recovery")) }
     }
 
@@ -364,6 +397,31 @@ mod tests {
             assert!(error.contains("still syncing a folder:\n") && error.contains("f\nStop it"), "{error}");
         }
         assert!(files(home.path()).len() > 9, "nothing was removed");
+    }
+
+    #[test]
+    fn homebrew_removes_the_program_itself() {
+        use Key::*;
+        for (path, brew) in [("/opt/homebrew/Cellar/gdmon/0.1.2/bin/gdmon", true), ("/home/linuxbrew/.linuxbrew/Cellar/gdmon/0.1.2/bin/gdmon", true),
+                             ("/opt/homebrew/Cellar/other/1/bin/gdmon", false), ("/home/a/.local/bin/gdmon", false)] {
+            assert_eq!(brewed(Path::new(path)), brew, "{path}");
+        }
+        let home = home();
+        fs::create_dir(home.path().join("bin")).unwrap();
+        fs::write(home.path().join("bin/gdmon"), "x").unwrap();
+        let found = Found { brew: true, path: Vec::new(), ..found(home.path()) };
+        let (wanted, shown) = answer(&found, &[&[Enter], &[Enter]]);
+        assert!(wanted == Some(Wanted::default()) && found.asks());
+        assert!(shown.contains("installed with Homebrew") && shown.contains("a@x.com") && !shown.contains("Program ") && !shown.contains("Uninstall GDMon"), "{shown}");
+        assert!(answer(&found, &[&[Down, Cancel]]).0.is_none());
+        let (wanted, _) = answer(&found, &[&[Down, Enter], &[Down, Enter]]);
+        let said = RefCell::new(String::new());
+        assert!(found.remove(&wanted.unwrap(), false, &|line| said.borrow_mut().push_str(&format!("{line}\n"))).unwrap());
+        assert_eq!(files(home.path()), ["bin/gdmon"], "the program stays");
+        let said = said.into_inner();
+        assert!(said.starts_with("✓ Sign-ins") && said.ends_with("run:\n  brew uninstall gdmon\n"), "{said}");
+        // Nothing is saved: nothing to ask.
+        assert!(!Found { saved: false, copies: (0, 0), ..found }.asks());
     }
 
     #[test]
