@@ -80,7 +80,7 @@ jobs:
         run: |
           skip=() only=()
           for test in $TIMED; do skip+=(--skip "$test") only+=("$test"); done
-          cargo test --locked --target "$TARGET" $OPTIONS -- "${skip[@]}"
+          cargo test --locked --target "$TARGET" $OPTIONS --lib --bins --tests -- "${skip[@]}"
           cargo test --locked --target "$TARGET" $OPTIONS --test sync -- --test-threads=1 "${only[@]}"
 
       - name: Add the Google client
