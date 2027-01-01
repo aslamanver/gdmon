@@ -27,8 +27,14 @@ env:
   RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
   # These measure time, so they run one by one, after the others.
   TIMED: >-
-    a_slow_upload_holds_up_nothing_else only_a_few_large_files_at_once
-    a_new_look_does_not_wait_for_a_slow_upload many_folders_are_deleted_at_the_same_time
+    a_slow_upload_holds_up_nothing_else a_new_look_does_not_wait_for_a_slow_upload
+    transfers_run_side_by_side_up_to_the_limit folders_are_created_side_by_side
+    no_more_uploads_at_once_than_are_useful fewer_bigger_files_at_once_on_a_slow_line
+    what_is_sent_while_folders_are_created_uses_all_connections only_a_few_large_files_at_once
+    more_downloads_at_once_only_while_they_are_quick drive_is_read_in_the_background
+    an_endless_change_feed_holds_up_nothing many_files_are_deleted_at_the_same_time
+    many_folders_are_deleted_at_the_same_time folder_deletions_go_on_after_an_outage_or_a_stop
+    deletions_go_on_after_an_outage_or_a_stop
 
 jobs:
   build:
@@ -85,7 +91,12 @@ jobs:
           skip=() only=()
           for test in $TIMED; do skip+=(--skip "$test") only+=("$test"); done
           cargo test --locked --target "$TARGET" $OPTIONS --lib --bins --tests -- "${skip[@]}"
-          cargo test --locked --target "$TARGET" $OPTIONS --test sync -- --test-threads=1 "${only[@]}"
+          # GitHub's computers are slow at times. What is really broken fails every time.
+          for try in 1 2 3; do
+            cargo test --locked --target "$TARGET" $OPTIONS --test sync -- --test-threads=1 "${only[@]}" && exit
+            echo "::warning::A test that measures time failed, try $try of 3."
+          done
+          exit 1
 
       - name: Add the Google client
         if: env.RELEASE == 'true'

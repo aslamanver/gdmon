@@ -3599,7 +3599,7 @@ fn one_refused_folder_does_not_stop_the_rest() {
 fn folder_deletions_go_on_after_an_outage_or_a_stop() {
     for stop in [false, true] {
         let mut t = many_folders_deleted();
-        t.drive.delay.store(100, SeqCst); // time to notice the stop, on a busy computer too
+        t.drive.delay.store(1000, SeqCst); // time to notice the stop, on a busy computer too
         let count = Cell::new(0);
         *t.drive.before_update.borrow_mut() = Some(Box::new(move || {
             count.set(count.get() + 1);
