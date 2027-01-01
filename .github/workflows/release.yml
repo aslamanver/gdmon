@@ -3,7 +3,10 @@
 #   scripts/release.sh --tag
 #
 # The tag must be the version in Cargo.toml. If anything fails, nothing is released.
-# Needs the repository secret GOOGLE_CREDENTIALS: the contents of credentials.json.
+# Needs these repository secrets:
+#   GOOGLE_CREDENTIALS    the contents of credentials.json
+#   CERTIFICATE           the certificate for scripts/sign-mac.sh and its key, a .p12 file as base64 text
+#   CERTIFICATE_PASSWORD  the password of that .p12 file
 # And one for Homebrew. Without it, the release works but Homebrew is not updated:
 # TAP_KEY, the private deploy key of aslamanver/homebrew-tap.
 name: Test and release
@@ -66,14 +69,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the version and the secret
+      - name: Check the version and the secrets
         if: env.RELEASE == 'true'
         env:
-          HAS_SECRET: ${{ secrets.GOOGLE_CREDENTIALS != '' }}
+          HAS_CLIENT: ${{ secrets.GOOGLE_CREDENTIALS != '' }}
+          HAS_CERTIFICATE: ${{ secrets.CERTIFICATE != '' && secrets.CERTIFICATE_PASSWORD != '' }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."; exit 1; }
-          [ "$HAS_SECRET" = true ] || { echo "::error::The repository secret GOOGLE_CREDENTIALS is missing."; exit 1; }
+          [ "$HAS_CLIENT" = true ] || { echo "::error::The repository secret GOOGLE_CREDENTIALS is missing."; exit 1; }
+          [ "$HAS_CERTIFICATE" = true ] || { echo "::error::The repository secret CERTIFICATE or CERTIFICATE_PASSWORD is missing."; exit 1; }
 
       - name: Get Rust
         run: |
@@ -125,6 +130,23 @@ jobs:
           if [ "$RUNNER_OS" = Linux ] && readelf -l "out/$FILE" | grep INTERP; then
             echo "::error::The program needs other files. It must run on every Linux."; exit 1
           fi
+
+      - name: Sign it
+        if: env.RELEASE == 'true' && runner.os == 'macOS'
+        env:
+          CERTIFICATE: ${{ secrets.CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+        run: |
+          keychain=$RUNNER_TEMP/signing.keychain-db file=$RUNNER_TEMP/certificate.p12 password=$(uuidgen)
+          trap 'rm -f "$file"; security delete-keychain "$keychain"' EXIT
+          (umask 077; base64 -D <<< "$CERTIFICATE" > "$file")
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$file" -P "$CERTIFICATE_PASSWORD" -f pkcs12 -T /usr/bin/codesign -k "$keychain" > /dev/null
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain"
+          scripts/sign-mac.sh "out/$FILE"
 
       # The real installer, with this program in place of the newest release.
       - name: Install it

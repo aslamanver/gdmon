@@ -22,4 +22,5 @@ done
 rm -f target/mac/gdmon-macos-*
 cp target/aarch64-apple-darwin/release/gdmon target/mac/gdmon-macos-arm64
 cp target/x86_64-apple-darwin/release/gdmon target/mac/gdmon-macos-x64
+scripts/sign-mac.sh target/mac/gdmon-macos-* || echo "They work on this Mac, but cannot be released without the signature."
 ls -l target/mac

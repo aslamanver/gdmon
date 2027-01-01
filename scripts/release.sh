@@ -66,6 +66,10 @@ wait_for_tests() {
 case ${1:-} in
 --tag)
     check
+    secrets=$(gh secret list --json name -q '.[].name') || stop "GitHub cannot be reached. Check the connection and 'gh auth status'."
+    for name in GOOGLE_CREDENTIALS CERTIFICATE CERTIFICATE_PASSWORD; do
+        echo "$secrets" | grep -qx "$name" || stop "the repository secret $name is missing on GitHub."
+    done
     ask "Release $tag for everyone?"
     wait_for_tests
     git tag -f -m "$tag" "$tag" "$commit"
@@ -81,6 +85,7 @@ case ${1:-} in
         # The program holds its version, so an old file is noticed.
         grep -qaF "$version" "$file" || stop "$file is not version $version. Build it again."
     done
+    scripts/sign-mac.sh --check target/dist/gdmon-macos-* || stop "sign the Mac programs first: scripts/sign-mac.sh target/dist/gdmon-macos-*"
     ask "Release $tag from target/dist for everyone?"
     wait_for_tests
     (cd target/dist && shasum -a 256 gdmon-* > SHA256SUMS)
