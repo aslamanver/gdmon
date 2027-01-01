@@ -4278,8 +4278,8 @@ fn new_settings_are_noticed_during_a_long_upload() {
     save_settings(&t, &format!("folder_id = {folder}\n"), 100);
     t.sync.settings = Some(Settings::load(&t.root).unwrap().1);
     for i in 0..60 { t.write(&format!("up/{i}"), "x"); }
-    t.drive.delay.store(20, SeqCst);
-    t.sync.slice = Duration::from_millis(40);
+    t.drive.delay.store(200, SeqCst); // 6 seconds in all
+    t.sync.slice = Duration::from_secs(1); // it looks after 1 to 4 seconds
     save_settings(&t, &format!("folder_id = {folder}\ninterval = 7\n"), 9);
     struct Never;
     impl LocalChanges for Never {
@@ -4288,6 +4288,7 @@ fn new_settings_are_noticed_during_a_long_upload() {
     assert_eq!(watch(&mut t.sync, &mut Never, Duration::from_secs(5), &|_| Ok(())).unwrap(), ".drive changed, reloading…");
     t.sync.end();
     let up = |t: &Test| t.drive.tree().keys().filter(|k| k.starts_with("up/")).count();
+    println!("{} of 60", up(&t));
     assert!((1..60).contains(&up(&t)), "{}", up(&t));
     // The rest follows after the start.
     t.restart(PLAIN).cycles(2);

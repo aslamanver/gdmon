@@ -35,6 +35,9 @@ env:
     an_endless_change_feed_holds_up_nothing many_files_are_deleted_at_the_same_time
     many_folders_are_deleted_at_the_same_time folder_deletions_go_on_after_an_outage_or_a_stop
     deletions_go_on_after_an_outage_or_a_stop
+    new_settings_are_noticed_during_a_long_upload many_missing_files_are_looked_up_at_the_same_time
+    changes_are_read_during_transfers deleted_folders_are_counted says_that_drive_is_read_again
+    what_was_read_before_our_own_changes_does_not_undo_them new_files_in_a_deleted_folder_survive
 
 jobs:
   build:
