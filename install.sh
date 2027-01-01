@@ -3,8 +3,8 @@ echo --% >/dev/null;: ' | out-null
 <#'
 # Installs GDMon (Google Drive Monitor), or updates it. The same file works everywhere:
 #
-#   Mac, Linux:            curl -fsSL https://github.com/aslamanver/gdmon/releases/latest/download/install.sh | sh
-#   Windows (PowerShell):  irm https://github.com/aslamanver/gdmon/releases/latest/download/install.sh | iex
+#   Mac, Linux:            curl -fsSL https://raw.githubusercontent.com/aslamanver/gdmon/main/install.sh | sh
+#   Windows (PowerShell):  irm https://raw.githubusercontent.com/aslamanver/gdmon/main/install.sh | iex
 #
 # It installs the newest version and needs no administrator rights.
 #
@@ -75,7 +75,7 @@ main() {
         MINGW* | MSYS* | CYGWIN*)
             # Git Bash and the like: let PowerShell run its part of this file.
             export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' # do not take the address for a path
-            exec powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm '$url/install.sh' | iex"
+            exec powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm 'https://raw.githubusercontent.com/aslamanver/gdmon/main/install.sh' | iex"
             ;;
         *) fail "there is no version for $(uname -s)." ;;
     esac
@@ -125,7 +125,7 @@ exit
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue' # the progress bar makes downloads very slow
     if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
-        throw 'On a Mac or Linux, use: curl -fsSL https://github.com/aslamanver/gdmon/releases/latest/download/install.sh | sh'
+        throw 'On a Mac or Linux, use: curl -fsSL https://raw.githubusercontent.com/aslamanver/gdmon/main/install.sh | sh'
     }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
