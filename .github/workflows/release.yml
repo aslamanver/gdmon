@@ -4,6 +4,8 @@
 #
 # The tag must be the version in Cargo.toml. If anything fails, nothing is released.
 # Needs the repository secret GOOGLE_CREDENTIALS: the contents of credentials.json.
+# And one for Homebrew. Without it, the release works but Homebrew is not updated:
+# TAP_KEY, the private deploy key of aslamanver/homebrew-tap.
 name: Test and release
 
 on:
@@ -168,3 +170,41 @@ jobs:
           sha256sum gdmon-* > SHA256SUMS
           cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "GDMon ${GITHUB_REF_NAME#v}" --generate-notes ./*
+
+  homebrew:
+    name: Homebrew
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # To repeat it, re-run this job.
+      - name: Update Homebrew
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAP_KEY: ${{ secrets.TAP_KEY }}
+        run: |
+          [ -n "$TAP_KEY" ] || { echo "::warning::Homebrew was not updated: add the TAP_KEY secret."; exit 0; }
+          [ "$(gh release view --json tagName -q .tagName)" = "$GITHUB_REF_NAME" ] || { echo "$GITHUB_REF_NAME is not the newest release."; exit 0; }
+          cd "$RUNNER_TEMP"
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS
+
+          (umask 077; printf '%s\n' "$TAP_KEY" > tap_key)
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > known_hosts
+          export GIT_SSH_COMMAND="ssh -i $PWD/tap_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$PWD/known_hosts"
+          git clone -q --depth 1 git@github.com:aslamanver/homebrew-tap.git tap
+          cd tap
+
+          sed -i "s/^  version \".*\"/  version \"${GITHUB_REF_NAME#v}\"/" Formula/gdmon.rb
+          for name in macos-arm64 macos-x64 linux-arm64 linux-x64; do
+            sum=$(awk -v name="gdmon-$name" '{ sub(/^\*/, "", $2) } $2 == name { print $1 }' ../SHA256SUMS)
+            # It is on the line after the address.
+            sed -i "/gdmon-$name\"/{n;s/sha256 \".*\"/sha256 \"$sum\"/}" Formula/gdmon.rb
+            [ -n "$sum" ] && grep -q "sha256 \"$sum\"" Formula/gdmon.rb
+          done
+          if git diff --quiet; then
+            echo "Homebrew already has $GITHUB_REF_NAME."; exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qam "GDMon ${GITHUB_REF_NAME#v}"
+          git push
