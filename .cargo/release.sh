@@ -3,7 +3,7 @@
 #
 #   .cargo/release.sh           pushes the tag, such as v0.1.1. GitHub then tests, builds
 #                               and publishes it (.github/workflows/release.yml).
-#   .cargo/release.sh local     publishes the programs in target/dist, without GitHub's
+#   .cargo/release.sh upload    publishes the programs in target/dist, without GitHub's
 #                               tests and builds.
 set -e
 cd "$(dirname "$0")/.."
@@ -35,7 +35,7 @@ case ${1:-} in
     git push origin "$tag"
     echo "GitHub now builds $tag and publishes it if all tests pass. To watch: gh run watch"
     ;;
-local)
+upload)
     for name in linux-arm64 linux-x64 macos-arm64 macos-x64 windows-x64.exe; do
         file=target/dist/gdmon-$name
         [ -f "$file" ] || stop "$file is missing."
@@ -46,5 +46,5 @@ local)
     (cd target/dist && shasum -a 256 gdmon-* > SHA256SUMS)
     gh release create "$tag" target/dist/* --target main --title "GDMon $version" --generate-notes
     ;;
-*) stop "unknown: $1. Use it alone or with local." ;;
+*) stop "unknown: $1. Use it alone or with upload." ;;
 esac

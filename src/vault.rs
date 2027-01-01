@@ -74,13 +74,7 @@ fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let mut file = tempfile::Builder::new().prefix(".drive-token-").tempfile_in(folder)?; // mode 0600
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    if replace {
-        put(file, path)?;
-    } else if let Err(e) = file.persist_noclobber(path) {
-        if e.error.kind() != ErrorKind::AlreadyExists {
-            return Err(e.error.into());
-        }
-    }
+    put(file, path, replace)?;
     Ok(())
 }
 
@@ -89,13 +83,19 @@ fn secret_in(file: &Path) -> Result<Vec<u8>> {
     if let Some(secret) = known.as_ref().filter(|secret| secret.len() == SECRET) {
         return Ok(secret.clone());
     }
-    // Another gdmon may do the same at this moment: all use the one that is there then.
+    // An older gdmon, without the lock, may do the same at this moment: all use the one that is there then.
     write(file, &random::<SECRET>()?, known.is_some())?;
     read(file)?.filter(|secret| secret.len() == SECRET).ok_or_else(|| Error::fatal(format!("cannot save {}", file.display())))
 }
 
 /// Encrypt this and save it.
 pub fn save(place: &Place, text: &[u8]) -> Result<()> {
+    private_folder(place.secret.parent().unwrap_or(Path::new(".")))?; // absent on the first login
+    let _lock = lock(place)?;
+    save_locked(place, text)
+}
+
+fn save_locked(place: &Place, text: &[u8]) -> Result<()> {
     let (secret, computer) = (secret_in(&place.secret)?, computer());
     if computer.is_none() && !place.file.exists() {
         println!("This computer has no ID, so the saved Google sign-in could also be opened elsewhere if ~/.gdmon is copied.");
@@ -109,7 +109,7 @@ pub fn load(place: &Place) -> Result<Option<Vec<u8>>> {
     Ok(decrypt(&file, &secret, computer().as_deref()))
 }
 
-/// Keep other programs from replacing or removing logins until the result is dropped.
+/// Keep other programs from saving, replacing or removing logins until the result is dropped.
 fn lock(place: &Place) -> Result<fs::File> {
     let file = private(fs::File::options().write(true).create(true).truncate(false)).open(place.secret.with_file_name("logins.lock"))?;
     file.lock()?;
@@ -122,7 +122,7 @@ pub fn update(place: &Place, text: &[u8]) -> Result<bool> {
     if !place.file.try_exists()? {
         return Ok(false);
     }
-    save(place, text).map(|()| true)
+    save_locked(place, text).map(|()| true)
 }
 
 /// Remove a login, if it is there.

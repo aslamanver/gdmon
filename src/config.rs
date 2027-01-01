@@ -239,14 +239,7 @@ pub fn write_whole(path: &Path, text: &str, replace: bool) -> Result<bool> {
     file.write_all(text.as_bytes()).map_err(failed)?;
     system::permit_settings(file.as_file(), path).map_err(failed)?;
     file.as_file().sync_all().map_err(failed)?;
-    if replace {
-        return system::put(file, path).map(|_| true).map_err(failed);
-    }
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(failed(e.error)),
-    }
+    system::put(file, path, replace).map_err(failed)
 }
 
 /// "~/Documents" instead of the whole path.

@@ -26,14 +26,22 @@ pub fn patiently<T>(mut act: impl FnMut() -> std::io::Result<T>) -> std::io::Res
     }
 }
 
-/// Put a finished file in its place, instead of the one that may be there. If that fails,
-/// the unfinished one is removed.
-pub fn put(file: tempfile::NamedTempFile, path: &std::path::Path) -> std::io::Result<()> {
+/// Put a finished file in its place, instead of the one that may be there. Without `replace`
+/// that one stays, and the result is false. If it fails, the unfinished one is removed.
+pub fn put(file: tempfile::NamedTempFile, path: &std::path::Path, replace: bool) -> std::io::Result<bool> {
     let mut file = Some(file);
-    patiently(|| file.take().expect("kept below").persist(path).map(drop).map_err(|e| {
-        file = Some(e.file);
-        e.error
-    }))
+    let done = patiently(|| {
+        let file_now = file.take().expect("kept below");
+        let done = if replace { file_now.persist(path) } else { file_now.persist_noclobber(path) };
+        done.map(drop).map_err(|e| {
+            file = Some(e.file);
+            e.error
+        })
+    });
+    match done {
+        Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        other => other.map(|()| true),
+    }
 }
 
 /// Why Windows cannot have a file with this name, although other systems can.

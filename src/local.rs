@@ -300,7 +300,7 @@ impl Local {
         }
         system::permit(download.path(), old.map(|_| path.as_path()))?;
         let protected = old.and_then(|_| system::unprotect(&path));
-        let done = system::put(download, &path);
+        let done = system::put(download, &path, true);
         if let Some(as_before) = protected {
             let _ = fs::set_permissions(&path, as_before);
         }

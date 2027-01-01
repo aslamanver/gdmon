@@ -54,7 +54,7 @@ pub fn save(path: &Path, root: &str, cursor: &str, read_at: u64, nodes: &BTreeMa
     }
     let Summed(rest, sum) = out.into_inner().map_err(|e| e.into_error())?;
     write!(rest, "{:x}", sum.finalize())?;
-    crate::system::put(file, path)?;
+    crate::system::put(file, path, true)?;
     Ok(())
 }
 
