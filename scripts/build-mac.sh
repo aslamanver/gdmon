@@ -18,6 +18,8 @@ mkdir -p target/mac
 for target in $targets; do
     cargo build --release --locked --bin gdmon --target $target
 done
+# macOS may refuse to start a program that was copied over an older one.
+rm -f target/mac/gdmon-macos-*
 cp target/aarch64-apple-darwin/release/gdmon target/mac/gdmon-macos-arm64
 cp target/x86_64-apple-darwin/release/gdmon target/mac/gdmon-macos-x64
 ls -l target/mac

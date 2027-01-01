@@ -36,9 +36,16 @@ ask() {
 
 # Wait for the tests of this code. Documentation alone is not tested again.
 wait_for_tests() {
-    missing=0 told=
+    missing=0 lost=0 told=
     while :; do
-        run=$(gh run list --workflow release.yml --branch main --event push --limit 1 --json headSha,status,conclusion -q '.[] | .headSha + " " + .status + " " + .conclusion')
+        run=$(gh run list --workflow release.yml --branch main --event push --limit 1 --json headSha,status,conclusion -q '.[] | .headSha + " " + .status + " " + .conclusion' 2> /dev/null) || {
+            # The connection may be lost for a moment.
+            lost=$((lost + 1))
+            [ $lost -le 30 ] || stop "GitHub cannot be reached. Check the connection and 'gh auth status'."
+            sleep 10
+            continue
+        }
+        lost=0
         tested=${run%% *}
         if git diff --quiet "${tested:-none}" "$commit" -- . ':!*.md' ':!LICENSE' 2> /dev/null; then
             case ${run#* } in
