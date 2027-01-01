@@ -9,7 +9,7 @@ use crate::vault::{self, Place};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What only Google can do.
 pub trait Google {
@@ -42,6 +42,29 @@ pub fn same(one: &str, other: &str) -> bool {
     one.to_lowercase() == other.to_lowercase()
 }
 
+fn load(place: &Place) -> Result<Option<Value>> {
+    Ok(vault::load(place)?.and_then(|file| serde_json::from_slice(&file).ok()))
+}
+
+/// The email addresses of all accounts that are signed in, sorted.
+pub fn signed_in(home: &Path) -> Result<Vec<String>> {
+    let files = match std::fs::read_dir(home.join("accounts")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        files => files?,
+    };
+    let mut found = Vec::new();
+    for file in files {
+        let file = file?.path();
+        if file.extension().is_some_and(|end| end == "enc") {
+            // One that cannot be opened here, such as a copy from another computer, does not count.
+            let login = load(&Place { file, secret: home.join("secret.key") })?;
+            found.extend(login.map(|login| text(&login, "email").to_string()).filter(|email| !email.is_empty()));
+        }
+    }
+    found.sort_by_key(|email| email.to_lowercase());
+    Ok(found)
+}
+
 pub struct Accounts<'a> {
     /// Where everything of gdmon is.
     pub home: PathBuf,
@@ -57,26 +80,12 @@ impl Accounts<'_> {
     }
 
     fn load(&self, place: &Place) -> Result<Option<Value>> {
-        Ok(vault::load(place)?.and_then(|file| serde_json::from_slice(&file).ok()))
+        load(place)
     }
 
     /// The email addresses of all accounts that are signed in, sorted.
     pub fn list(&self) -> Result<Vec<String>> {
-        let files = match std::fs::read_dir(self.home.join("accounts")) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            files => files?,
-        };
-        let mut found = Vec::new();
-        for file in files {
-            let file = file?.path();
-            if file.extension().is_some_and(|end| end == "enc") {
-                // One that cannot be opened here, such as a copy from another computer, does not count.
-                let login = self.load(&Place { file, secret: self.home.join("secret.key") })?;
-                found.extend(login.map(|login| text(&login, "email").to_string()).filter(|email| !email.is_empty()));
-            }
-        }
-        found.sort_by_key(|email| email.to_lowercase());
-        Ok(found)
+        signed_in(&self.home)
     }
 
     /// The login of this account. None if it is not signed in, or was with another

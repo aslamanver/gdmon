@@ -13,6 +13,7 @@ use gdmon::state::{identity, State, Target, STATE};
 use gdmon::sync::{persist, run_once, watch, Choice, Options, Sync};
 use gdmon::system;
 use gdmon::terminal;
+use gdmon::uninstall;
 use gdmon::paths::is_inside;
 use gdmon::watch::{LocalChanges, Poll, Watcher};
 use std::cell::Cell;
@@ -99,6 +100,9 @@ struct Args {
     /// Choose a Google account to sign out on this computer
     #[arg(long, conflicts_with_all = ["apply", "once", "resolve", "setup"])]
     sign_out: bool,
+    /// Remove GDMon from this computer. Asks first. Your synced files stay
+    #[arg(long, conflicts_with_all = ["local_folder", "apply", "once", "resolve", "setup", "sign_out"])]
+    uninstall: bool,
 }
 
 const BUSY: &str = "This folder is already being synced by another GDMon";
@@ -114,7 +118,7 @@ enum End {
 impl Args {
     /// The same options for starting again. Conflicts were settled only for the first time.
     fn again(&self) -> Vec<OsString> {
-        let Args { local_folder, setup: _, apply, direction, deletions, verbose, once, interval, parallel, ignore, resolve: _, recovery_days, sign_out: _ } = self;
+        let Args { local_folder, setup: _, apply, direction, deletions, verbose, once, interval, parallel, ignore, resolve: _, recovery_days, sign_out: _, uninstall: _ } = self;
         let mut again: Vec<OsString> = Vec::new();
         for (name, on) in [("--apply", apply), ("--verbose", verbose), ("--once", once)] {
             again.extend(on.then(|| name.into()));
@@ -274,6 +278,19 @@ fn sign_out(color: bool) -> Result<bool> {
     })
 }
 
+/// Remove the program, and what else the user wants to be gone.
+fn remove(color: bool) -> Result<bool> {
+    let found = uninstall::look(&config::home(), system::installed())?;
+    if !can_ask() {
+        return Err(Error::fatal("--uninstall needs a terminal, to choose with the arrow keys"));
+    }
+    let Some(wanted) = in_window(color, |console| found.ask(console))? else {
+        println!("Nothing was changed.");
+        return Ok(false);
+    };
+    found.remove(&wanted, color && terminal::can_draw(), &|line| println!("{line}"))
+}
+
 /// Was Esc pressed? Waits a moment for it. The keyboard is quiet at that time.
 fn esc_pressed() -> Result<bool> {
     check_stop()?;
@@ -334,6 +351,9 @@ fn start(args: Args) -> Result<End> {
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     if args.sign_out {
         return sign_out(color).map(End::Done);
+    }
+    if args.uninstall {
+        return remove(color).map(End::Done);
     }
     if !args.local_folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return usage("the local folder must exist and must not be a symlink");
@@ -427,6 +447,7 @@ fn start(args: Args) -> Result<End> {
         // The one above is only for this account and Drive folder.
         let Some(only) = target.begin(&identity_now, &state_dir)? else { return usage(BUSY) };
         _locks = Some((file, only));
+        target.name(system::plain(root_text));
         let (logs, name) = (config::logs(), format!("{mark}.log"));
         let _ = std::fs::remove_file(config::home().join("google-limits.log")); // from before each folder had its own
         let _ = std::fs::remove_file(logs.join(&name)); // from the last run
@@ -625,7 +646,8 @@ mod tests {
         let text = no_folder("me@x.com");
         assert!(text.contains("me@x.com cannot open it") && text.contains("Run gdmon --setup to choose"));
         assert!(typed("--setup").setup && typed("--sign-out").sign_out);
-        for wrong in ["--sign-out --apply", "--sign-out --setup"] {
+        assert!(typed("--uninstall").uninstall);
+        for wrong in ["--sign-out --apply", "--sign-out --setup", "--uninstall --apply", "--uninstall --sign-out", "--uninstall folder"] {
             assert!(Args::try_parse_from(std::iter::once("gdmon").chain(wrong.split(' '))).is_err());
         }
     }

@@ -291,3 +291,76 @@ pub fn typed(found: &mut Vec<u8>, wait: Duration) -> Result<Option<bool>> {
     }
     Ok(Some(true))
 }
+
+// Uninstalling
+
+/// Where install.sh puts the program.
+pub fn installed() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".local/bin/gdmon"))
+}
+
+/// The files that install.sh may have added the folder of the program to, and what it
+/// wrote there.
+fn path_files() -> Vec<(PathBuf, &'static str)> {
+    const SH: &str = "\n# GDMon\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
+    const FISH: &str = "\n# GDMon\nset -gx PATH \"$HOME/.local/bin\" $PATH\n";
+    let Some(home) = std::env::home_dir() else { return Vec::new() };
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut files: Vec<_> = set("ZDOTDIR").filter(|dir| *dir != home).map(|dir| dir.join(".zshrc")).into_iter().collect();
+    files.extend([".zshrc", ".bash_profile", ".bashrc", ".profile"].map(|name| home.join(name)));
+    let mut files: Vec<_> = files.into_iter().map(|file| (file, SH)).collect();
+    files.push((set("XDG_CONFIG_HOME").unwrap_or(home.join(".config")).join("fish/conf.d/gdmon.fish"), FISH));
+    files
+}
+
+/// The text without what install.sh added to it. None if that is not there.
+fn without(text: &str, added: &str) -> Option<String> {
+    // At the beginning there may be no empty line above it.
+    let (before, after) = text.split_once(added).or_else(|| text.strip_prefix(&added[1..]).map(|rest| ("", rest)))?;
+    // Do not join the lines around it.
+    let between = if before.is_empty() || before.ends_with('\n') || after.is_empty() { "" } else { "\n" };
+    Some(format!("{before}{between}{after}"))
+}
+
+/// Where install.sh added this folder to PATH, for the user.
+pub fn on_path(_: &Path) -> Vec<String> {
+    path_files().into_iter().filter(|(file, added)| fs::read_to_string(file).is_ok_and(|text| without(&text, added).is_some()))
+        .map(|(file, _)| file.display().to_string()).collect()
+}
+
+/// Take the folder out of PATH again, where install.sh added it.
+pub fn off_path(_: &Path) -> crate::error::Result<()> {
+    for (file, added) in path_files() {
+        let Some(text) = fs::read_to_string(&file).ok().and_then(|text| without(&text, added)) else { continue };
+        if text.is_empty() && added.contains("set -gx") {
+            fs::remove_file(&file)?; // it was only for us
+        } else {
+            // The file itself, if this is a link to it.
+            crate::config::write_whole(&file.canonicalize()?, &text, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove the program, which may be this one.
+pub fn remove_program(program: &Path) -> Result<()> {
+    fs::remove_file(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without;
+
+    #[test]
+    fn takes_back_what_the_installer_added() {
+        let added = "\n# GDMon\nline\n";
+        for (text, expected) in [
+            ("", None), ("# GDMon\nother\n", None), ("# GDMon\nline 2\n", None),
+            ("\n# GDMon\nline\n", Some("")), ("# GDMon\nline\na\n", Some("a\n")),
+            ("a\n\n# GDMon\nline\n", Some("a\n")), ("a\n\n# GDMon\nline\nb\n", Some("a\nb\n")),
+            ("a\n# GDMon\nline\n", Some("a")), ("a\n# GDMon\nline\nb\n", Some("a\nb\n")),
+        ] {
+            assert_eq!(without(text, added).as_deref(), expected, "{text:?}");
+        }
+    }
+}

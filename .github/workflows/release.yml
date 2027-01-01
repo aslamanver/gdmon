@@ -1,0 +1,165 @@
+# Tests GDMon on every push. Pushing a version tag also releases it:
+#
+#   git tag v0.1.1 && git push origin v0.1.1
+#
+# The tag must be the version in Cargo.toml. If anything fails, nothing is released.
+# Needs the repository secret GOOGLE_CREDENTIALS: the contents of credentials.json.
+name: Test and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+  # These measure time, so they run one by one, after the others.
+  TIMED: >-
+    a_slow_upload_holds_up_nothing_else only_a_few_large_files_at_once
+    a_new_look_does_not_wait_for_a_slow_upload many_folders_are_deleted_at_the_same_time
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, on: macos-26, target: aarch64-apple-darwin }
+          - { name: macos-x64, on: macos-26-intel, target: x86_64-apple-darwin }
+          - { name: linux-arm64, on: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: linux-x64, on: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: windows-x64.exe, on: windows-2025, target: x86_64-pc-windows-msvc, options: --config .cargo/windows.toml }
+    env:
+      TARGET: ${{ matrix.target }}
+      OPTIONS: ${{ matrix.options }}
+      FILE: gdmon-${{ matrix.name }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - name: Keep line ends as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version and the secret
+        if: env.RELEASE == 'true'
+        env:
+          HAS_SECRET: ${{ secrets.GOOGLE_CREDENTIALS != '' }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."; exit 1; }
+          [ "$HAS_SECRET" = true ] || { echo "::error::The repository secret GOOGLE_CREDENTIALS is missing."; exit 1; }
+
+      - name: Get Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+
+      - name: Get the C compiler for Linux
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy musl-tools
+
+      - name: Test
+        env:
+          # Not the usual folder on Windows, whose name is shortened to RUNNER~1.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          skip=() only=()
+          for test in $TIMED; do skip+=(--skip "$test") only+=("$test"); done
+          cargo test --locked --target "$TARGET" $OPTIONS -- "${skip[@]}"
+          cargo test --locked --target "$TARGET" $OPTIONS --test sync -- --test-threads=1 "${only[@]}"
+
+      - name: Add the Google client
+        if: env.RELEASE == 'true'
+        env:
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+        run: printf '%s' "$GOOGLE_CREDENTIALS" > credentials.json
+
+      - name: Build
+        if: runner.os != 'Windows'
+        run: cargo build --release --locked --bin gdmon --target "$TARGET"
+
+      - name: Build
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call .cargo\build-windows.cmd
+
+      - name: Collect the program
+        run: |
+          rm -f credentials.json
+          mkdir out
+          case $FILE in *.exe) end=.exe ;; *) end= ;; esac
+          cp "target/$TARGET/release/gdmon$end" "out/$FILE"
+          if [ "$RUNNER_OS" = Linux ] && readelf -l "out/$FILE" | grep INTERP; then
+            echo "::error::The program needs other files. It must run on every Linux."; exit 1
+          fi
+
+      # The real installer, with this program in place of the newest release.
+      - name: Install it
+        run: |
+          mkdir try && cp "out/$FILE" try/
+          (cd try && sha256sum "$FILE" > SHA256SUMS)
+          sed 's|https://github.com/aslamanver/gdmon/releases/latest/download|http://127.0.0.1:8123|' install.sh > try/install.sh
+          grep -q 127.0.0.1 try/install.sh
+          python=$(command -v python3 || command -v python)
+          "$python" -m http.server 8123 --bind 127.0.0.1 --directory try > /dev/null 2>&1 &
+          trap 'kill %1' EXIT
+          for _ in $(seq 50); do curl -fs -o /dev/null http://127.0.0.1:8123/SHA256SUMS && break; sleep 0.2; done
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Get-Content -Raw try/install.sh | iex"
+            program=$(cygpath "$LOCALAPPDATA")/Programs/gdmon/gdmon.exe
+          else
+            sh try/install.sh
+            program=$HOME/.local/bin/gdmon
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$("$program" --version | tr -d '\r')" = "gdmon $version" ]
+
+      - name: Hand over the program
+        if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.FILE }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      # All files are uploaded before the release can be seen.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          [ "$(ls | wc -l)" -eq 5 ]
+          sha256sum gdmon-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "GDMon ${GITHUB_REF_NAME#v}" --generate-notes ./*

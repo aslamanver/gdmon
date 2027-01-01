@@ -74,6 +74,17 @@ impl Target {
         Target { file }
     }
 
+    /// Write down which folder this is, for `syncing`. The sync works without it too.
+    pub fn name(&self, folder: &str) {
+        let file = self.file.with_extension(FOLDER);
+        if std::fs::read_to_string(&file).is_ok_and(|known| known == folder) {
+            return;
+        }
+        if let Ok(mut file) = private(File::options().write(true).create(true).truncate(true)).open(file) {
+            let _ = file.write_all(folder.as_bytes());
+        }
+    }
+
     /// Was it synced with something else the last time? What both sides had in common
     /// before that is out of date: files that are missing now were perhaps deleted
     /// for the sake of the other one, and must not be deleted here too.
@@ -104,6 +115,27 @@ impl Target {
         file.write_all(identity.as_bytes())?;
         Ok(Some(file))
     }
+}
+
+/// The end of the name of the file that says which folder a `Target` is for.
+const FOLDER: &str = "folder";
+
+/// The local folders that are being synced right now, by any GDMon of this user. None
+/// for one whose name is not known.
+pub fn syncing(states: &Path) -> Result<Vec<Option<String>>> {
+    let files = match std::fs::read_dir(states) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        files => files?,
+    };
+    let mut found = Vec::new();
+    for file in files {
+        let path = file?.path();
+        if path.extension().is_some_and(|end| end == "target") && File::options().write(true).open(&path)?.try_lock().is_err() {
+            found.push(std::fs::read_to_string(path.with_extension(FOLDER)).ok().filter(|name| !name.is_empty()));
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 impl State {
@@ -255,6 +287,22 @@ mod tests {
             drop(held);
             assert!(!target.is_new(identity), "the one that was refused changed nothing");
         }
+    }
+
+    #[test]
+    fn says_what_is_being_synced() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(syncing(&home.path().join("none")).unwrap().is_empty());
+        let targets = ["a", "b", "c"].map(|name| Target::new(home.path().join(format!("{name}.target"))));
+        targets[0].name("/old name");
+        targets[0].name("/one");
+        targets[2].name("/three");
+        let mut held: Vec<File> = targets.iter().map(|t| t.begin("x", home.path()).unwrap().unwrap()).collect();
+        assert_eq!(syncing(home.path()).unwrap(), [None, Some("/one".into()), Some("/three".into())]);
+        held.remove(0);
+        assert_eq!(syncing(home.path()).unwrap(), [None, Some("/three".into())]);
+        held.clear();
+        assert!(syncing(home.path()).unwrap().is_empty());
     }
 
     #[test]

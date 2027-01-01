@@ -63,6 +63,11 @@ impl Console<'_> {
         (self.choose)(Menu::of_answers(title, answers, now, default))
     }
 
+    /// A question without a usual answer, beginning at the first one.
+    pub fn one_of<const N: usize>(&self, question: &str, list: [(&str, &str); N]) -> Result<Option<usize>> {
+        (self.choose)(Menu::new(only(question), list.map(|(name, note)| Row::answer(name, note)).into(), 0))
+    }
+
     /// A question that is answered with yes or no; None to go back.
     fn sure(&self, question: &str, yes: &str, no: &str, default: bool) -> Result<Option<bool>> {
         let mut list = answers([("Yes", yes), ("No", no)]);

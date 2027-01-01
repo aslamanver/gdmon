@@ -19,5 +19,6 @@ pub mod state;
 pub mod sync;
 pub mod system;
 pub mod terminal;
+pub mod uninstall;
 pub mod vault;
 pub mod watch;

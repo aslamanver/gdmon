@@ -294,3 +294,101 @@ pub fn typed(found: &mut Vec<u8>, wait: Duration) -> Result<Option<bool>> {
         }
     }
 }
+
+// Uninstalling
+
+/// Where install.sh puts the program.
+pub fn installed() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|data| PathBuf::from(data).join(r"Programs\gdmon\gdmon.exe"))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// PATH of this user as it is saved, with names such as %USERPROFILE%, and its type.
+fn saved_path() -> Option<(String, u32)> {
+    let (key, name, flags) = (wide("Environment"), wide("Path"), registry::RRF_RT_REG_SZ | registry::RRF_RT_REG_EXPAND_SZ | registry::RRF_NOEXPAND);
+    let (mut kind, mut size) = (0, 0);
+    let mut read = |text: *mut u16, size: &mut u32| unsafe {
+        registry::RegGetValueW(registry::HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), flags, &mut kind, text.cast(), size)
+    };
+    if read(std::ptr::null_mut(), &mut size) != 0 {
+        return None;
+    }
+    let mut text = vec![0u16; size as usize / 2 + 1];
+    size = size_of_val(&text[..]) as u32;
+    if read(text.as_mut_ptr(), &mut size) != 0 {
+        return None;
+    }
+    let end = text.iter().position(|c| *c == 0)?;
+    Some((String::from_utf16(&text[..end]).ok()?, kind))
+}
+
+/// PATH without this folder. None if it is not in there.
+fn without(path: &str, folder: &str) -> Option<String> {
+    let same = |entry: &&str| entry.trim_end_matches('\\').to_lowercase() == folder.trim_end_matches('\\').to_lowercase();
+    path.split(';').any(|entry| same(&entry)).then(|| path.split(';').filter(|entry| !same(entry)).collect::<Vec<_>>().join(";"))
+}
+
+fn folder_of(program: &Path) -> String {
+    plain(&program.parent().unwrap_or(program).to_string_lossy()).to_string()
+}
+
+/// Where install.sh added this folder to PATH, for the user.
+pub fn on_path(program: &Path) -> Vec<String> {
+    let listed = saved_path().is_some_and(|(path, _)| without(&path, &folder_of(program)).is_some());
+    listed.then(|| "your user settings".into()).into_iter().collect()
+}
+
+/// Take the folder out of PATH again.
+pub fn off_path(program: &Path) -> crate::error::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as windows;
+    let Some((path, kind)) = saved_path() else { return Ok(()) };
+    let Some(path) = without(&path, &folder_of(program)) else { return Ok(()) };
+    let (key, name, text) = (wide("Environment"), wide("Path"), wide(&path));
+    let result = unsafe {
+        registry::RegSetKeyValueW(registry::HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), kind, text.as_ptr().cast(), size_of_val(&text[..]) as u32)
+    };
+    if result != 0 {
+        return Err(Error::from_raw_os_error(result as i32).into());
+    }
+    // Tells running programs, so that new terminals know it.
+    unsafe {
+        windows::SendMessageTimeoutW(windows::HWND_BROADCAST, windows::WM_SETTINGCHANGE, 0, key.as_ptr() as isize,
+                                     windows::SMTO_ABORTIFHUNG, 1000, std::ptr::null_mut());
+    }
+    Ok(())
+}
+
+/// Remove the program, which may be this one. Windows does not delete a program that is
+/// running, but lets us rename it. Another one deletes it as soon as we have ended; if
+/// that fails, install.sh does the next time.
+pub fn remove_program(program: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let folder = program.parent().unwrap_or(program);
+    super::patiently(|| fs::rename(program, folder.join(format!("gdmon-old-{}.exe", std::process::id()))))?;
+    let old = r#""%GDMON_FOLDER%\gdmon-old-*.exe""#;
+    let _ = Command::new("cmd")
+        .raw_arg(format!(r#"/d /c "(for /l %i in (1,1,30) do @if exist {old} (del /q /f {old} & if exist {old} ping -n 2 127.0.0.1)) & rmdir "%GDMON_FOLDER%"""#))
+        .env("GDMON_FOLDER", folder_of(program)).current_dir(std::env::temp_dir())
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(threads::CREATE_NO_WINDOW).spawn();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without;
+
+    #[test]
+    fn takes_the_folder_out_of_path() {
+        let folder = r"C:\Users\a\gdmon";
+        for (path, expected) in [
+            ("", None), (r"C:\x;%USERPROFILE%\bin", None), (r"C:\Users\a\gdmon2", None),
+            (r"C:\Users\a\gdmon", Some("")), (r"C:\x;%A%\b;c:\users\A\gdmon\", Some(r"C:\x;%A%\b")), (r"C:\Users\a\gdmon;C:\x;", Some(r"C:\x;")),
+        ] {
+            assert_eq!(without(path, folder).as_deref(), expected, "{path}");
+        }
+    }
+}

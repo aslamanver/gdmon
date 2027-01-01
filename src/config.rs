@@ -233,7 +233,7 @@ pub fn create_rules(root: &Path) -> Result<bool> {
 }
 
 /// Write a file in one step: it is never half written. False if it exists and must not be replaced.
-fn write_whole(path: &Path, text: &str, replace: bool) -> Result<bool> {
+pub fn write_whole(path: &Path, text: &str, replace: bool) -> Result<bool> {
     let failed = |e: std::io::Error| Error::fatal(format!("cannot save {}: {e}", show(path)));
     let mut file = temp_file(path.parent().unwrap_or(path)).map_err(failed)?;
     file.write_all(text.as_bytes()).map_err(failed)?;
