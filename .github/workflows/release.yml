@@ -1,4 +1,4 @@
-# Tests GDMon on every push. Pushing a version tag also releases it:
+# Tests GDMon on every push, except of documentation alone. Pushing a version tag also releases it:
 #
 #   git tag v0.1.1 && git push origin v0.1.1
 #
@@ -9,8 +9,10 @@ name: Test and release
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v*'] # always, whatever has changed
+    paths-ignore: ['**.md', LICENSE] # also in .cargo/release.sh
   pull_request:
+    paths-ignore: ['**.md', LICENSE]
 
 permissions:
   contents: read
@@ -158,6 +160,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Already released from a computer. Nothing to do."; exit 0
+          fi
           cd dist
           [ "$(ls | wc -l)" -eq 5 ]
           sha256sum gdmon-* > SHA256SUMS

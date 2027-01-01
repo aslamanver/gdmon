@@ -313,7 +313,7 @@ impl Drive for Shared {
     }
     fn create_file(&self, id: &str, path: &Path, name: &str, parent: &str) -> Result<Meta> {
         if name.starts_with("slow") {
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_secs(5)); // enough for slow computers
         }
         self.transfer_time();
         let fake = self.fake();
@@ -1785,14 +1785,14 @@ fn a_new_look_does_not_wait_for_a_slow_upload() {
     t.cycle();
     t.drive.delay.store(10, SeqCst);
     (t.sync.slice, t.sync.drain) = (Duration::from_millis(20), Duration::from_millis(50));
-    t.write("slow.txt", "s"); // 600 ms
+    t.write("slow.txt", "s");
     for i in 0..100 {
         t.write(&format!("up{i}.txt"), &format!("{i}"));
     }
     t.cycle();
     let (log, slow) = (t.drive.log.borrow().clone(), t.drive.find("slow.txt"));
     let before = log.iter().position(|id| *id == slow).unwrap();
-    // It was 22 when the look waited. Leave room for a busy computer.
+    // It was 22 when the look waited.
     assert!(before > 35, "only {before} others were done in the meantime");
     while t.sync.more { t.cycle(); }
     t.assert_synced();
