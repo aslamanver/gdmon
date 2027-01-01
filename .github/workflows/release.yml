@@ -1,6 +1,6 @@
 # Tests GDMon on every push, except of documentation alone. Pushing a version tag also releases it:
 #
-#   git tag v0.1.1 && git push origin v0.1.1
+#   scripts/release.sh --tag
 #
 # The tag must be the version in Cargo.toml. If anything fails, nothing is released.
 # Needs the repository secret GOOGLE_CREDENTIALS: the contents of credentials.json.
@@ -12,7 +12,7 @@ on:
   push:
     branches: [main]
     tags: ['v*'] # always, whatever has changed
-    paths-ignore: ['**.md', LICENSE] # also in .cargo/release.sh
+    paths-ignore: ['**.md', LICENSE] # also in scripts/release.sh
   pull_request:
     paths-ignore: ['**.md', LICENSE]
 
@@ -100,7 +100,7 @@ jobs:
       - name: Build
         if: runner.os == 'Windows'
         shell: cmd
-        run: call .cargo\build-windows.cmd
+        run: call scripts\build-windows.cmd
 
       - name: Collect the program
         run: |

@@ -1,4 +1,4 @@
-# For building on Windows; build-windows.cmd uses this.
+# For building on Windows; scripts/build-windows.cmd uses this.
 [build]
 rustc-wrapper = "" # the script in config.toml needs a Unix shell
 
