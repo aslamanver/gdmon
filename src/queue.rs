@@ -353,8 +353,13 @@ mod tests {
         }
         line.socket().unwrap().set_nonblocking(false).unwrap();
         line.socket().unwrap().set_read_timeout(Some(Duration::from_secs(600))).unwrap();
-        let begun = Instant::now();
-        ended(line.read(&mut [0; 10]).map(drop), begun, 500);
+        // Within one computer, Windows Server 2022 lets all of it arrive. That is the next case.
+        if line.line.as_ref().unwrap().unsent() > 0 {
+            let begun = Instant::now();
+            ended(line.read(&mut [0; 10]).map(drop), begun, 500);
+        } else {
+            assert!(cfg!(windows), "something should be stuck");
+        }
 
         // All of it has arrived, but there is no answer.
         let (_lines, mut line, _other) = pair(100, 900);

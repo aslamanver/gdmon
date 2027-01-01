@@ -105,7 +105,7 @@ impl Deletion {
     pub fn run(&self, drive: &dyn Drive) -> Checked<Option<Gone>> {
         let entry = &self.entry;
         match &self.side {
-            Side::Local { id } => Ok(Some(gone(drive, id)?)),
+            Side::Local { id } => Ok(Some(gone(drive, id, &Mutex::default())?)),
             Side::Drive { path, known } => {
                 expect(drive, &entry.id, known.as_ref())?;
                 if entry.kind == Kind::Dir && !drive.children(&entry.id, None)?.is_empty() {
@@ -155,12 +155,32 @@ impl Tree {
     }
 }
 
-fn gone(drive: &dyn Drive, id: &str) -> Result<Gone> {
-    Ok(match drive.get(id)? {
-        None => Gone::Missing,
-        Some(meta) if meta.trashed => Gone::Trashed,
-        Some(_) => Gone::Elsewhere,
-    })
+/// Why this item is no longer in the tree. `folders` holds what is known by now about
+/// whether folders are in the trash, so that each is asked about only once.
+fn gone(drive: &dyn Drive, id: &str, folders: &Mutex<HashMap<String, bool>>) -> Result<Gone> {
+    let Some(mut meta) = drive.get(id)? else { return Ok(Gone::Missing) };
+    // Drive marks what is in a trashed folder a little later than the folder itself.
+    let mut above = Vec::new();
+    let trashed = loop {
+        if meta.trashed {
+            break true;
+        }
+        let Some(parent) = meta.parents.pop().filter(|_| above.len() < 100) else { break false };
+        let known = folders.lock().unwrap().get(&parent).copied();
+        if let Some(known) = known {
+            break known;
+        }
+        let folder = drive.get(&parent)?;
+        above.push(parent);
+        match folder {
+            Some(folder) => meta = folder,
+            None => break false,
+        }
+    };
+    if !above.is_empty() {
+        folders.lock().unwrap().extend(above.into_iter().map(|id| (id, trashed)));
+    }
+    Ok(if trashed { Gone::Trashed } else { Gone::Elsewhere })
 }
 
 /// The part of a transfer that runs on its own thread: only network requests
@@ -656,7 +676,7 @@ impl Remote {
         if let Some(known) = self.gone.get(id) {
             return Ok(*known);
         }
-        let why = gone(&*self.drive, id)?;
+        let why = gone(&*self.drive, id, &Mutex::default())?;
         self.gone.insert(id.into(), why);
         Ok(why)
     }
@@ -668,7 +688,8 @@ impl Remote {
 
     /// Ask why many files are no longer in the tree, for `why_gone`.
     pub fn look_up_gone(&mut self, ids: &[&str]) -> Result<()> {
-        let (found, outcome) = at_once(self.parallel.min(LOOK_AT_ONCE), ids, |id| Ok((id.to_string(), gone(&*self.drive, id)?)));
+        let folders = Mutex::default();
+        let (found, outcome) = at_once(self.parallel.min(LOOK_AT_ONCE), ids, |id| Ok((id.to_string(), gone(&*self.drive, id, &folders)?)));
         self.gone.extend(found);
         outcome
     }

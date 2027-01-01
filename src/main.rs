@@ -5,7 +5,7 @@ use gdmon::config::{self, Config, Deletions, Direction};
 use gdmon::drive::{path_of, Drive, HttpDrive};
 use gdmon::error::{check_stop, request_stop, Error, Result};
 use gdmon::local::Local;
-use gdmon::progress::{About, Progress, LABEL};
+use gdmon::progress::{About, Progress};
 use gdmon::reload::Settings;
 use gdmon::remote::Remote;
 use gdmon::setup;
@@ -438,24 +438,43 @@ fn start(args: Args) -> Result<End> {
     let id = folder.id.clone();
     let about = About { account: email, local: config::short(&root), remote: folder.name.clone(),
                         direction, deletions: deletions != Deletions::Never, ..About::default() };
-    // Takes a request for each folder above, so do not wait long for it.
+    // Takes a request for each folder above, and one for the storage, so do not wait
+    // long for them.
     let (path, above, (found, wait)) = (about.path.clone(), drive.clone(), channel());
+    let (storage, account, told) = (about.storage.clone(), drive.clone(), found.clone());
+    let ask_storage = move || {
+        let (storage, account, told) = (storage.clone(), account.clone(), told.clone());
+        std::thread::spawn(move || {
+            if let Ok((used, Some(limit))) = account.storage() {
+                *storage.lock().unwrap() = Some((used, limit));
+            }
+            let _ = told.send(());
+        });
+    };
+    ask_storage();
     std::thread::spawn(move || {
         let _ = path.set(path_of(&*above, &folder));
         let _ = found.send(());
     });
-    let _ = wait.recv_timeout(Duration::from_secs(2));
-    println!();
-    for (label, text) in about.lines() {
-        println!("  {label:<LABEL$}{text}");
+    let until = Instant::now() + Duration::from_secs(2);
+    for _ in 0..2 {
+        let _ = wait.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
+    // What is below the account's line, because that one is kept up to date.
+    let mut printed = Vec::new();
+    let mut say = |text: String| {
+        println!("{text}");
+        printed.push(text);
+    };
     println!();
+    about.printed(usize::MAX, color && terminal::can_draw()).into_iter().for_each(&mut say);
+    say(String::new());
     if !args.apply {
         println!("Preview only, no changes made. Use --apply to sync.");
     }
 
     if anew {
-        println!("The Google account or Drive folder is another one than last time, so this starts like a first sync.\n");
+        say("The Google account or Drive folder is another one than last time, so this starts like a first sync.\n".into());
     }
     // A preview must not remove the old state, only leave it out.
     let state = State::open(&state_dir.join(if anew && !args.apply { "none" } else { STATE }), args.apply)?;
@@ -470,7 +489,7 @@ fn start(args: Args) -> Result<End> {
                 Box::new(watcher) as Box<dyn LocalChanges>
             }
             Err(e) => {
-                println!("Cannot watch for local changes ({e}); checking every {interval}s instead.");
+                say(format!("Cannot watch for local changes ({e}); checking every {interval}s instead."));
                 Box::new(Poll)
             }
         }
@@ -511,6 +530,8 @@ fn start(args: Args) -> Result<End> {
             progress.window = Some(Box::new(terminal::window));
         }
         progress.about = Some(about);
+        progress.begin_below(&printed);
+        progress.ask_storage = Some(Box::new(ask_storage));
         progress.turn = Some(terminal::draw);
         progress.quiet = Some(terminal::quiet);
         progress.color = color;

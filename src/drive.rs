@@ -245,6 +245,13 @@ impl HttpDrive {
         Ok((id.into(), v["user"]["emailAddress"].as_str().unwrap_or_default().into()))
     }
 
+    /// How many bytes the account uses, and how many it may use, if there is a limit.
+    pub fn storage(&self) -> Result<(u64, Option<u64>)> {
+        let v = self.json("GET", "/drive/v3/about", &[("fields", "storageQuota(limit,usage)")], None, 1)?;
+        let bytes = |name: &str| v["storageQuota"][name].as_str().and_then(|n| n.parse().ok());
+        Ok((bytes("usage").ok_or_else(|| Error::fatal("Drive did not say how much storage is used"))?, bytes("limit")))
+    }
+
     fn once(&self, method: &str, url: &str, query: Pairs, headers: Pairs, body: Option<&[u8]>) -> Result<ureq::Response> {
         let lane = &self.lanes[match method { "GET" => 0, "PUT" => PIECES, _ => 1 }];
         let (mut refreshed, mut limited) = (false, 0);

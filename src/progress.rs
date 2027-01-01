@@ -151,6 +151,9 @@ pub struct About {
     /// The name of the Drive folder, until its whole path is known.
     pub remote: String,
     pub path: Arc<OnceLock<String>>,
+    /// How many bytes of storage the account uses, and how many it may use, once that is
+    /// known and if there is a limit.
+    pub storage: Arc<Mutex<Option<(u64, u64)>>>,
     pub direction: Direction,
     /// Are deletions synced too?
     pub deletions: bool,
@@ -190,11 +193,47 @@ fn turn(turns: &(Mutex<Option<usize>>, Condvar), sign: impl Fn(usize) -> String,
     }
 }
 
+/// Ask no more often than this how much storage is left: while the window is open, and
+/// after something was uploaded or put in the trash.
+const STORAGE_AGE: Duration = Duration::from_secs(60);
+/// Google takes some seconds to count what was uploaded.
+const STORAGE_SETTLES: Duration = Duration::from_secs(20);
+/// Otherwise ask this often, because the account's other programs use the same storage.
+const STORAGE_IDLE: Duration = Duration::from_secs(3600);
+
+fn has_settled(now: Instant, changed: Instant) -> bool {
+    now.saturating_duration_since(changed) >= STORAGE_SETTLES
+}
+
+/// Is less than 5% of the storage left?
+fn is_low(used: u64, limit: u64) -> bool {
+    limit.saturating_sub(used) < limit.div_ceil(20)
+}
+
+/// The account's line as it was printed at the start, which is kept up to date.
+struct Head {
+    line: String,
+    /// How many columns each line needs that was printed below it.
+    below: Vec<usize>,
+}
+
+/// After so many lines, it has left the screen for good.
+const HEAD_LINES: usize = 500;
+
+/// How many columns this needs, without its colors.
+fn columns_of(line: &str) -> usize {
+    let mut parts = line.split("\x1b[");
+    let first = parts.next().unwrap_or_default();
+    std::iter::once(first).chain(parts.map(|p| p.split_once('m').map_or("", |(_, text)| text))).flat_map(str::chars).map(wide).sum()
+}
+
 /// Columns for the labels above the bar.
 pub const LABEL: usize = 14;
 
 impl About {
-    pub fn lines(&self) -> Vec<(&'static str, String)> {
+    /// What to show, with its label. The storage is shortened or left out if the
+    /// account's line would be longer than this.
+    pub fn lines(&self, longest: usize) -> Vec<(&'static str, String)> {
         let remote = self.path.get().unwrap_or(&self.remote);
         let (direction, deletions) = match self.direction {
             Direction::Both => (None, "synced both ways"),
@@ -202,11 +241,43 @@ impl About {
             Direction::Download => (Some("download only, Drive is never changed"), "synced from Drive"),
         };
         let deletions = if self.deletions { deletions } else { "not synced" };
-        let mut lines = vec![("Signed in as", clean(&self.account)), ("Local folder", clean(&self.local)),
+        let mut account = clean(&self.account);
+        if let Some(left) = self.storage_shown(longest) {
+            account = format!("{account} · {left}");
+        }
+        let mut lines = vec![("Signed in as", account), ("Local folder", clean(&self.local)),
          ("Drive folder", clean(remote))];
         lines.extend(direction.map(|text| ("Direction", text.into())));
         lines.push(("Deletions", deletions.into()));
         lines
+    }
+
+    /// The same as they are printed at the start.
+    pub fn printed(&self, longest: usize, color: bool) -> Vec<String> {
+        let mut lines: Vec<String> = self.lines(longest).into_iter().map(|(label, text)| format!("  {label:<LABEL$}{text}")).collect();
+        if color {
+            lines[0] = self.warn(&lines[0], longest, PLAIN);
+        }
+        lines
+    }
+
+    fn storage_shown(&self, longest: usize) -> Option<String> {
+        let (used, limit) = (*self.storage.lock().unwrap())?;
+        let room = longest.saturating_sub(clean(&self.account).chars().count() + 3);
+        storage_left(used, limit).into_iter().find(|text| text.chars().count() <= room)
+    }
+
+    /// The account's line with the storage in yellow, if little is left. `around` is the
+    /// color of the rest.
+    fn warn(&self, line: &str, longest: usize, around: &str) -> String {
+        let low = self.storage.lock().unwrap().is_some_and(|(used, limit)| is_low(used, limit));
+        match self.storage_shown(longest).filter(|_| low) {
+            Some(left) => {
+                let after = if around.is_empty() { String::new() } else { format!("\x1b[{around}m") };
+                line.replacen(&left, &format!("\x1b[{YELLOW}m{left}\x1b[0m{after}"), 1)
+            }
+            None => line.into(),
+        }
     }
 }
 
@@ -219,6 +290,14 @@ pub struct Progress {
     pub window: Option<Box<dyn FnMut(bool)>>,
     is_open: bool,
     pub about: Option<About>,
+    /// Asks anew how much storage is left, without waiting for the answer.
+    pub ask_storage: Option<Box<dyn Fn()>>,
+    asked_storage: Instant,
+    /// When something was last uploaded or put in the trash, if we did not ask since.
+    storage_changed: Option<Instant>,
+    head: Option<Head>,
+    /// It was told that little storage is left.
+    told_low: bool,
     waiting: Option<Waiting>,
     status: Option<Status>,
     /// Draws from another thread, if signs may turn.
@@ -256,7 +335,7 @@ pub struct Progress {
 impl Progress {
     pub fn new(write: Box<dyn FnMut(&str)>, screen: Box<dyn Fn() -> (usize, usize)>) -> Self {
         Progress {
-            write, screen, color: false, window: None, is_open: false, about: None, waiting: None, status: None, turn: None, quiet: None, tight: 0, title: String::new(), news: String::new(), end: None, held: Vec::new(), traffic: VecDeque::new(), up: Side::default(), down: Side::default(), before: None, large: Vec::new(),
+            write, screen, color: false, window: None, is_open: false, about: None, ask_storage: None, asked_storage: Instant::now(), storage_changed: None, head: None, told_low: false, waiting: None, status: None, turn: None, quiet: None, tight: 0, title: String::new(), news: String::new(), end: None, held: Vec::new(), traffic: VecDeque::new(), up: Side::default(), down: Side::default(), before: None, large: Vec::new(),
             current: String::new(), since: None, active: (None, [0; 3]), samples: VecDeque::new(), drawn: None, lines: 0,
         }
     }
@@ -305,6 +384,9 @@ impl Progress {
         self.active.0 = Some(now);
         let side = if upload { &mut self.up } else { &mut self.down };
         side.done.add(folder, bytes);
+        if upload && bytes > 0 {
+            self.storage_changed = Some(now);
+        }
         // More may arrive than was expected, but never show more than 100%.
         side.total.files = side.total.files.max(side.done.files);
         side.total.folders = side.total.folders.max(side.done.folders);
@@ -367,9 +449,11 @@ impl Progress {
         let edge = bar_width(width) + 2;
         lines.push((PLAIN, String::new()));
         lines.push((GREY, cut(&format!("{foot:>edge$}"), columns.saturating_sub(1))));
+        self.check_storage(now, STORAGE_AGE);
         // First to go if there is no room.
         let about = self.about(width);
-        if about.len() + lines.len() <= rows {
+        let has_about = !about.is_empty() && about.len() + lines.len() <= rows;
+        if has_about {
             lines.splice(0..0, about);
         }
         shorten(&mut lines, rows);
@@ -385,9 +469,13 @@ impl Progress {
             if row > 0 {
                 text += "\r\n";
             }
-            if let Some((color, line)) = row.checked_sub(top).and_then(|i| lines.get(i)) {
+            if let Some((i, (color, line))) = row.checked_sub(top).and_then(|i| Some((i, lines.get(i)?))) {
                 text += &left;
-                text += &self.paint(color, line);
+                let painted = self.paint(color, line);
+                text += &match &self.about {
+                    Some(about) if self.color && i == 0 && has_about => about.warn(&painted, bar_width(width).saturating_sub(LABEL), color),
+                    _ => painted,
+                };
             }
             text += "\x1b[K";
         }
@@ -396,8 +484,9 @@ impl Progress {
 
     fn about(&self, columns: usize) -> Vec<(&'static str, String)> {
         let Some(about) = &self.about else { return Vec::new() };
-        about.lines().into_iter().map(|(label, text)| {
-            let text = tail(&text, bar_width(columns).saturating_sub(LABEL));
+        let longest = bar_width(columns).saturating_sub(LABEL);
+        about.lines(longest).into_iter().map(|(label, text)| {
+            let text = tail(&text, longest);
             (GREY, cut(&format!("  {label:<LABEL$}{text}"), columns.saturating_sub(1)))
         }).collect()
     }
@@ -553,6 +642,88 @@ impl Progress {
         (self.write)(&line);
         (self.lines, self.drawn) = (2, None);
         self.status = Some(Status { color, parts, columns, length });
+    }
+
+    /// These lines were printed at the start: the account's, and all below it.
+    pub fn begin_below(&mut self, lines: &[String]) {
+        self.head = lines.first().map(|line| Head { line: line.clone(), below: Vec::new() });
+        lines.iter().skip(1).for_each(|line| self.printed(line));
+        self.told_low = self.storage().is_some_and(|(used, limit)| is_low(used, limit)); // that line says so
+    }
+
+    /// This was printed as well.
+    pub fn printed(&mut self, text: &str) {
+        if let Some(head) = &mut self.head {
+            head.below.extend(text.split('\n').map(columns_of));
+            if head.below.len() > HEAD_LINES {
+                self.head = None;
+            }
+        }
+    }
+
+    /// Something else was printed, so it is no longer certain where the account's line is.
+    pub fn lose_head(&mut self) {
+        self.head = None;
+    }
+
+    /// Something was put in the trash on Drive.
+    pub fn trashed(&mut self) {
+        self.storage_changed = Some(Instant::now());
+    }
+
+    fn storage(&self) -> Option<(u64, u64)> {
+        self.about.as_ref().and_then(|about| *about.storage.lock().unwrap())
+    }
+
+    /// What to say if little storage is left by now: once, until there is more again.
+    pub fn storage_news(&mut self) -> Option<String> {
+        let (used, limit) = self.storage()?;
+        if !is_low(used, limit) {
+            // Not again and again if it goes up and down a little.
+            self.told_low &= limit - used < limit.div_ceil(100) * 6;
+            return None;
+        }
+        if std::mem::replace(&mut self.told_low, true) {
+            return None;
+        }
+        Some(self.yellow(&if used >= limit {
+            "! Google storage is full, uploads will fail".into()
+        } else {
+            format!("! Google storage is almost full: {}", storage_left(used, limit)[0])
+        }))
+    }
+
+    /// While there is nothing to do: ask how much storage is left if it is time, and
+    /// show what is known now.
+    pub fn follow_storage(&mut self, now: Instant) {
+        self.check_storage(now, if self.storage_changed.is_some_and(|t| has_settled(now, t)) { STORAGE_AGE } else { STORAGE_IDLE });
+        self.renew_head();
+    }
+
+    fn check_storage(&mut self, now: Instant, age: Duration) {
+        if let Some(ask) = self.ask_storage.as_ref().filter(|_| now.saturating_duration_since(self.asked_storage) >= age) {
+            self.asked_storage = now;
+            self.storage_changed = self.storage_changed.filter(|t| !has_settled(now, *t));
+            ask();
+        }
+    }
+
+    /// Write the account's line again where it stands, if it has changed and is still on
+    /// the screen.
+    fn renew_head(&mut self) {
+        let (Some(head), Some(about), Some(status), false) = (&mut self.head, &self.about, &self.status, self.is_open) else { return };
+        let (columns, rows) = (self.screen)();
+        let line = about.printed(columns.saturating_sub(LABEL + 3), self.color).swap_remove(0);
+        // A line that wraps could not be replaced.
+        if line == head.line || columns_of(&line) >= columns || columns_of(&head.line) > columns {
+            return;
+        }
+        let height = |needs: usize| needs.saturating_sub(1) / columns + 1;
+        let up = self.lines - 1 + height(status.length) + head.below.iter().map(|needs| height(*needs)).sum::<usize>() + 1;
+        if up < rows {
+            (self.write)(&format!("\x1b7\x1b[{up}A\r{line}\x1b[K\x1b8"));
+            head.line = line;
+        }
     }
 
     /// Is that line shown at the moment?
@@ -828,6 +999,27 @@ fn number(value: f64) -> String {
     if value < 10.0 && value > 0.0 { format!("{value:.1}") } else { format!("{value:.0}") }
 }
 
+/// "(39%) 5.9 GB of 15 GB left" and shorter ways to say it, for this many bytes used and
+/// allowed. Counted like Google does: 1 GB is 1024 MB.
+fn storage_left(used: u64, limit: u64) -> Vec<String> {
+    if used >= limit {
+        return vec!["storage full, uploads will fail".into(), "storage full".into()];
+    }
+    let size = |bytes: u64| {
+        let (mut value, mut names) = (bytes as f64 / 1048576.0, ["MB", "GB", "TB"].into_iter());
+        let mut name = names.next().unwrap();
+        while value >= 1023.95 {
+            let Some(next) = names.next() else { break };
+            (value, name) = (value / 1024.0, next);
+        }
+        let text = format!("{value:.1}");
+        format!("{} {name}", text.strip_suffix(".0").unwrap_or(&text))
+    };
+    let percent = (limit - used) as f64 / limit as f64 * 100.0;
+    let (percent, left) = (if percent < 1.0 { "<1%".into() } else { format!("{:.0}%", percent.floor()) }, size(limit - used));
+    vec![format!("({percent}) {left} of {} left", size(limit)), format!("({percent}) {left} left"), format!("{percent} left")]
+}
+
 /// "48 MB"
 fn size(bytes: u64) -> String {
     let (per, name) = unit(bytes);
@@ -884,6 +1076,8 @@ fn fit(name: &str, columns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     fn progress() -> Progress {
         Progress::new(Box::new(|_| ()), Box::new(|| (100, 30)))
@@ -912,13 +1106,216 @@ mod tests {
 
     #[test]
     fn the_direction_is_shown_unless_it_is_both() {
-        let shown = |direction, deletions| About { direction, deletions, ..About::default() }.lines().split_off(3)
+        let shown = |direction, deletions| About { direction, deletions, ..About::default() }.lines(50).split_off(3)
             .into_iter().map(|(label, text)| format!("{label}: {text}")).collect::<Vec<_>>().join("; ");
         assert_eq!(shown(Direction::Both, true), "Deletions: synced both ways");
         assert_eq!(shown(Direction::Both, false), "Deletions: not synced");
         assert_eq!(shown(Direction::Upload, true), "Direction: upload only, local files are never changed; Deletions: synced to Drive");
         assert_eq!(shown(Direction::Download, true), "Direction: download only, Drive is never changed; Deletions: synced from Drive");
         assert_eq!(shown(Direction::Download, false), "Direction: download only, Drive is never changed; Deletions: not synced");
+    }
+
+    #[test]
+    fn the_storage_is_counted_like_google_does() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(storage_left(9_720_000_000, 15 * GB), ["(39%) 5.9 GB of 15 GB left", "(39%) 5.9 GB left", "39% left"]);
+        assert_eq!(storage_left(300 * GB, 2048 * GB)[0], "(85%) 1.7 TB of 2 TB left");
+        assert_eq!(storage_left(15 * GB - GB / 20, 15 * GB)[0], "(<1%) 51.2 MB of 15 GB left");
+        assert_eq!(storage_left(0, 15 * GB)[0], "(100%) 15 GB of 15 GB left");
+        assert_eq!(storage_left(16 * GB, 15 * GB), ["storage full, uploads will fail", "storage full"]);
+        assert_eq!(storage_left(0, 0)[1], "storage full");
+    }
+
+    #[test]
+    fn the_storage_is_asked_for_once_a_minute_while_the_window_is_open() {
+        let mut p = progress();
+        p.expect(files(500), Tally::default(), Tally::default());
+        let about = About { account: "me@example.com".into(), ..About::default() };
+        let (text, asked) = (about.storage.clone(), Rc::new(Cell::new(0)));
+        let count = asked.clone();
+        p.about = Some(about);
+        p.ask_storage = Some(Box::new(move || count.set(count.get() + 1)));
+        assert!(!p.full(Instant::now(), 100, 30, Mood::default()).contains("left"), "not known yet");
+        assert_eq!(asked.get(), 0);
+        *text.lock().unwrap() = Some((1 << 30, 15 << 30));
+        for seconds in [61, 62, 100, 122] {
+            assert!(p.full(after(seconds), 100, 30, Mood::default()).contains("  Signed in as  me@example.com · (93%) 14 GB of 15 GB left\x1b[K"));
+        }
+        assert_eq!(asked.get(), 2);
+        for (length, left) in [(22, " · (93%) 14 GB of 15 GB left"), (23, " · (93%) 14 GB left"), (31, " · (93%) 14 GB left"),
+                               (32, " · 93% left"), (39, " · 93% left"), (40, "")] {
+            let long = format!("{}@example.com", "a".repeat(length - 12));
+            p.about.as_mut().unwrap().account = long.clone();
+            let shown = p.full(after(123), 100, 30, Mood::default());
+            assert!(shown.contains(&format!("  Signed in as  {long}{left}\x1b[K")), "{length}: {shown}");
+        }
+    }
+
+    #[test]
+    fn little_storage_is_yellow_and_told_once() {
+        const MB: u64 = 1 << 20;
+        let (all, log) = (15 * 1024 * MB, Rc::new(RefCell::new(String::new())));
+        let out = log.clone();
+        let mut p = Progress::new(Box::new(move |t| *out.borrow_mut() += t), Box::new(|| (80, 30)));
+        p.color = true;
+        let about = About { account: "me@example.com".into(), ..About::default() };
+        let storage = about.storage.clone();
+        let left = |bytes: u64| *storage.lock().unwrap() = Some((all - bytes, all));
+        left(769 * MB);
+        assert!(!about.printed(usize::MAX, true)[0].contains('\x1b'), "5% is enough");
+        let mut head = about.printed(usize::MAX, true);
+        head.push(String::new());
+        p.about = Some(about);
+        p.begin_below(&head);
+        assert_eq!(p.storage_news(), None);
+        left(600 * MB);
+        let yellow = "  Signed in as  me@example.com · \x1b[33m(3%) 600 MB of 15 GB left\x1b[0m";
+        assert_eq!(p.storage_news().unwrap(), "\x1b[33m! Google storage is almost full: (3%) 600 MB of 15 GB left\x1b[0m");
+        p.rest(GREEN, vec!["Monitoring".into()]);
+        p.follow_storage(Instant::now());
+        assert!(log.borrow().contains(&format!("\r{yellow}\x1b[K")), "{:?}", log.borrow());
+        // Once, however it goes on, until there is clearly more.
+        for bytes in [500, 0, 780, 700] {
+            left(bytes * MB);
+            assert_eq!(p.storage_news(), None);
+        }
+        left(2000 * MB);
+        assert_eq!(p.storage_news(), None);
+        left(0);
+        assert_eq!(p.storage_news().unwrap(), "\x1b[33m! Google storage is full, uploads will fail\x1b[0m");
+        // The address keeps its color in the window, and so does all without colors.
+        left(600 * MB);
+        p.expect(files(500), Tally::default(), Tally::default());
+        let shown = p.full(Instant::now(), 80, 30, Mood::default());
+        assert!(shown.contains(&format!("me@example.com · \x1b[33m(3%) 600 MB of 15 GB left\x1b[0m\x1b[{GREY}m\x1b[0m")), "{shown:?}");
+        p.color = false;
+        assert!(!p.full(Instant::now(), 80, 30, Mood::default()).contains("\x1b[33m"));
+        // What the line at the start says already is not told again.
+        p.begin_below(&head);
+        assert_eq!(p.storage_news(), None);
+    }
+
+    #[test]
+    fn the_account_line_is_kept_up_to_date() {
+        // A small terminal: what each row shows, and where the cursor is.
+        fn show(text: &str, rows: usize) -> Vec<String> {
+            let (mut screen, mut row, mut column, mut kept) = (vec![String::new(); rows], 0usize, 0usize, (0, 0));
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => column = 0,
+                    '\n' => {
+                        (row, column) = (row + 1, 0);
+                        if row == rows {
+                            screen.remove(0);
+                            screen.push(String::new());
+                            row -= 1;
+                        }
+                    }
+                    '\x1b' => match chars.next().unwrap() {
+                        '7' => kept = (row, column),
+                        '8' => (row, column) = kept,
+                        _ => {
+                            let mut n = String::new();
+                            while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                                n.push(d);
+                            }
+                            match chars.next().unwrap() {
+                                'A' => row = row.saturating_sub(n.parse().unwrap()),
+                                'K' => screen[row] = screen[row].chars().take(column).collect(),
+                                'J' => {
+                                    screen[row] = screen[row].chars().take(column).collect();
+                                    screen[row + 1..].fill(String::new());
+                                }
+                                other => panic!("{other}"),
+                            }
+                        }
+                    },
+                    c => {
+                        let mut line: Vec<char> = screen[row].chars().collect();
+                        line.resize(line.len().max(column + 1), ' ');
+                        line[column] = c;
+                        (screen[row], column) = (line.into_iter().collect(), column + 1);
+                    }
+                }
+            }
+            screen
+        }
+        let log = Rc::new(RefCell::new(String::new()));
+        let out = log.clone();
+        let mut p = Progress::new(Box::new(move |t| *out.borrow_mut() += t), Box::new(|| (80, 12)));
+        let about = About { account: "me@example.com".into(), local: "~/a".into(), remote: "Photos".into(), ..About::default() };
+        let (storage, asked) = (about.storage.clone(), Rc::new(Cell::new(0)));
+        let (count, gb) = (asked.clone(), 1u64 << 30);
+        *storage.lock().unwrap() = Some((5 * gb, 15 * gb));
+        let mut head: Vec<String> = about.lines(usize::MAX).into_iter().map(|(label, text)| format!("  {label:<LABEL$}{text}")).collect();
+        head.push(String::new());
+        *log.borrow_mut() += &(head.join("\n") + "\n");
+        p.begin_below(&head);
+        p.about = Some(about);
+        p.ask_storage = Some(Box::new(move || count.set(count.get() + 1)));
+        let rest = |p: &mut Progress, seconds| {
+            p.rest(GREEN, vec!["Monitoring".into()]);
+            p.follow_storage(after(seconds));
+        };
+        let say = |p: &mut Progress, text: &str| {
+            assert!(p.hide().is_empty());
+            *log.borrow_mut() += &format!("{text}\n");
+            p.printed(text);
+        };
+        rest(&mut p, 0);
+        let before = show(&log.borrow(), 12);
+        assert_eq!(before[0], "  Signed in as  me@example.com · (66%) 10 GB of 15 GB left");
+        assert_eq!((before[6].as_str(), asked.get()), ("● Monitoring", 0));
+        // Nothing is asked for an hour, unless something was uploaded or deleted.
+        rest(&mut p, 3500);
+        assert_eq!(asked.get(), 0);
+        rest(&mut p, 3601);
+        assert_eq!(asked.get(), 1);
+        p.done(true, false, "a", 5);
+        rest(&mut p, 3650);
+        assert_eq!(asked.get(), 1, "at most once a minute");
+        for seconds in [3662, 3800] {
+            rest(&mut p, seconds);
+            assert_eq!(asked.get(), 2);
+        }
+        p.trashed();
+        rest(&mut p, 3900);
+        p.done(false, false, "a", 5);
+        rest(&mut p, 4000);
+        assert_eq!(asked.get(), 3, "a download takes no storage");
+        // Not before Google has counted it.
+        p.storage_changed = Some(after(4100));
+        rest(&mut p, 4115);
+        assert_eq!(asked.get(), 3);
+        rest(&mut p, 4121);
+        assert_eq!(asked.get(), 4);
+        // The answer changes that line, and nothing else.
+        *storage.lock().unwrap() = Some((12 * gb, 15 * gb));
+        rest(&mut p, 4131);
+        let now = show(&log.borrow(), 12);
+        assert_eq!(now[0], "  Signed in as  me@example.com · (20%) 3 GB of 15 GB left");
+        assert_eq!(now[1..], before[1..]);
+        let length = log.borrow().len();
+        rest(&mut p, 4132);
+        assert_eq!(log.borrow().len(), length, "drawn only when it is new");
+        // Below messages with colors and several lines, and only while it is on the screen.
+        say(&mut p, "\x1b[32m✓ Uploaded a\x1b[0m\n    b");
+        *storage.lock().unwrap() = Some((15 * gb, 15 * gb));
+        rest(&mut p, 4133);
+        // The colors are nothing that the small terminal knows.
+        let text = log.borrow().replace("\x1b[32m", "").replace("\x1b[0m", "");
+        let now = show(&text, 12);
+        assert_eq!((now[0].as_str(), now[5].as_str(), now[6].as_str(), now[8].as_str()),
+                   ("  Signed in as  me@example.com · storage full, uploads will fail", "✓ Uploaded a", "    b", "● Monitoring"));
+        (0..3).for_each(|_| say(&mut p, "more"));
+        rest(&mut p, 4134);
+        let length = log.borrow().len();
+        *storage.lock().unwrap() = Some((0, 15 * gb));
+        rest(&mut p, 4135);
+        assert_eq!(log.borrow().len(), length, "it is no longer there");
+        p.printed(&"x\n".repeat(HEAD_LINES));
+        assert!(p.head.is_none());
     }
 
     #[test]
@@ -1114,7 +1511,7 @@ mod tests {
         let mut p = progress();
         p.expect(files(500), Tally::default(), Tally::default());
         let path = Arc::new(OnceLock::new());
-        p.about = Some(About { account: "me@example.com".into(), local: "~/a\x1b[2J".into(), remote: "Photos".into(), path: path.clone(), direction: Direction::Both, deletions: true });
+        p.about = Some(About { account: "me@example.com".into(), local: "~/a\x1b[2J".into(), remote: "Photos".into(), path: path.clone(), direction: Direction::Both, deletions: true, ..About::default() });
         let mut shown = |columns, rows| p.full(Instant::now(), columns, rows, Mood::default());
         let text = shown(100, 30);
         for part in ["  Signed in as  me@example.com\x1b[K", "  Local folder  ~/a?[2J\x1b[K", "  Drive folder  Photos\x1b[K", "  Deletions     synced both ways\x1b[K"] {

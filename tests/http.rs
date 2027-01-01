@@ -76,6 +76,16 @@ fn listing_follows_pages_and_quotes_names() {
 }
 
 #[test]
+fn storage_may_have_no_limit() {
+    let (drive, server) = serve(vec![
+        ok(r#"{"storageQuota":{"limit":"16106127360","usage":"9720000000"}}"#), ok(r#"{"storageQuota":{"usage":"5"}}"#), ok("{}")]);
+    assert_eq!(drive.storage().unwrap(), (9_720_000_000, Some(16_106_127_360)));
+    assert_eq!(drive.storage().unwrap(), (5, None));
+    assert!(drive.storage().is_err());
+    assert!(server.join().unwrap()[0].target().contains("fields=storageQuota(limit,usage)"));
+}
+
+#[test]
 fn several_folders_are_listed_with_one_request() {
     let (drive, server) = serve(vec![ok(&format!(r#"{{"files":[{FILE}]}}"#))]);
     assert_eq!(drive.children_of(&["p".into(), "q".into()]).unwrap().len(), 1);

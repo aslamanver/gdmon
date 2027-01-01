@@ -69,6 +69,8 @@ struct Fake {
     ids: Cell<usize>,
     /// Nothing answers until this is cleared.
     offline: Rc<Cell<bool>>,
+    /// What is in a folder in the trash is not marked as such yet, when asked about.
+    late_trash: Cell<bool>,
     /// How long each transfer takes, how many are running, and the most at once.
     delay: AtomicU64,
     active: AtomicUsize,
@@ -264,7 +266,9 @@ impl Drive for Shared {
         let fake = self.fake();
         fake.calls.borrow_mut().push("get");
         fake.online()?;
-        Ok(fake.public(if id == "root" { "ROOT" } else { id }))
+        let id = if id == "root" { "ROOT" } else { id };
+        let own = fake.items.borrow().get(id).is_some_and(|m| m.trashed);
+        Ok(fake.public(id).map(|m| Meta { trashed: if fake.late_trash.get() { own } else { m.trashed }, ..m }))
     }
     fn start_cursor(&self) -> Result<String> {
         let fake = self.fake();
@@ -709,6 +713,25 @@ fn deep_folder(setup: Setup) -> Test {
     t.cycle();
     t.assert_synced();
     t
+}
+
+#[test]
+fn what_is_in_a_trashed_folder_counts_as_trashed_at_once() {
+    let mut t = deep_folder(DELETE_ANY);
+    t.drive.put_as("OUT", "Elsewhere", None, "outside");
+    let (d, out) = (t.drive.find("d"), t.drive.find("d-x"));
+    t.drive.late_trash.set(true);
+    // Drive marks the contents of a folder a little later than the folder.
+    t.drive.trash(&d);
+    // This one was really moved out, to a folder that is not in the trash.
+    t.drive.change(&out, |m| m.parents = vec!["OUT".into()]);
+    t.drive.calls.borrow_mut().clear();
+    let output = t.cycles(2);
+    assert_eq!(output.matches("moved out of the Drive folder").count(), 1, "{output}");
+    assert!(!t.path("d").exists(), "{output}");
+    assert!(t.path("d-x/y").exists() && t.path("d0").exists());
+    let asked = t.drive.calls.borrow().iter().filter(|c| **c == "get").count();
+    assert!(asked < 28 * 7, "{asked} questions");
 }
 
 #[test]

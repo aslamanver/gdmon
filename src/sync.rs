@@ -638,7 +638,14 @@ impl Sync {
     pub fn out(&mut self, text: &str) {
         if !self.progress.as_mut().is_some_and(|p| p.hold(text)) {
             self.hide_progress();
-            (self.options.out)(text);
+            self.print(text);
+        }
+    }
+
+    fn print(&mut self, text: &str) {
+        (self.options.out)(text);
+        if let Some(progress) = &mut self.progress {
+            progress.printed(text);
         }
     }
 
@@ -652,6 +659,9 @@ impl Sync {
         if self.progress.is_none() {
             let rel = if items > 1 { format!("{rel}/ and the {} items in it", items - 1) } else { rel.to_string() };
             return self.say(if on_drive { "move to Drive trash" } else { "delete locally" }, &rel);
+        }
+        if let Some(progress) = self.progress.as_mut().filter(|_| on_drive) {
+            progress.trashed();
         }
         let deleted = if on_drive { &mut self.summary.0 } else { &mut self.summary.1 };
         deleted.add(if folder { format!("{rel}/") } else { rel.to_string() }, items);
@@ -695,7 +705,7 @@ impl Sync {
 
     fn hide_progress(&mut self) {
         for text in self.progress.as_mut().map(Progress::hide).unwrap_or_default() {
-            (self.options.out)(&text);
+            self.print(&text);
         }
     }
 
@@ -721,15 +731,22 @@ impl Sync {
                 format!("last change {}", time.format(if today { "%H:%M" } else { "%-d %b %H:%M" }))
             }));
             parts.push(HOW_TO_STOP.into());
+            if let Some(text) = self.progress.as_mut().and_then(Progress::storage_news) {
+                self.out_timed(&text);
+            }
             if let Some(progress) = &mut self.progress {
                 progress.rest(if conflicts + troubles > 0 { YELLOW } else { GREEN }, parts);
+                progress.follow_storage(Instant::now());
             }
         }
     }
 
     /// Say that Drive cannot be reached, or with None that it can be again.
     fn say_outage(&mut self, outage: Outage) {
-        let Some(progress) = self.progress.as_mut().filter(|_| self.watching_said) else { return print_outage(outage) };
+        let Some(progress) = self.progress.as_mut().filter(|_| self.watching_said) else {
+            self.progress.iter_mut().for_each(Progress::lose_head);
+            return print_outage(outage);
+        };
         if let Some((why, _)) = outage {
             self.offline.get_or_insert_with(Instant::now);
             progress.rest(YELLOW, vec!["Drive can't be reached, trying again".into(), why.into(), HOW_TO_STOP.into()]);
@@ -2314,6 +2331,7 @@ impl Sync {
         let what = format!("! {what}");
         let what = self.progress.as_ref().map_or(what.clone(), |p| p.yellow(&what));
         self.out(&format!("{what}\n  {question}"));
+        self.progress.iter_mut().for_each(Progress::lose_head);
         (self.options.confirm)(wanted.len(), tracked)
     }
 

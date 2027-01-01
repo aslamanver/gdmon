@@ -23,3 +23,8 @@ secret.key
 # macOS
 .DS_Store
 /backup/
+
+# Terraform: its state describes the real server
+terraform/.terraform/
+terraform/*.tfstate*
+terraform/*.tfvars
