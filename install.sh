@@ -73,9 +73,15 @@ main() {
             ;;
         Linux) system=linux ;;
         MINGW* | MSYS* | CYGWIN*)
-            # Git Bash and the like: let PowerShell run its part of this file.
-            export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' # do not take the address for a path
-            exec powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm 'https://raw.githubusercontent.com/aslamanver/gdmon/main/install.sh' | iex"
+            # Git Bash and the like: let PowerShell run its part of this file. It gets a saved
+            # file, because Microsoft Defender blocks "irm ... | iex" when a shell starts it.
+            temp=$(mktemp -d) || fail "cannot create a temporary folder."
+            trap 'rm -rf "$temp"' EXIT
+            trap 'exit 1' HUP INT TERM
+            from=https://raw.githubusercontent.com/aslamanver/gdmon/main/install.sh
+            fetch "$from" "$temp/install.ps1" && [ -s "$temp/install.ps1" ] || fail "could not download $from"
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$temp/install.ps1")" </dev/null
+            exit
             ;;
         *) fail "there is no version for $(uname -s)." ;;
     esac
