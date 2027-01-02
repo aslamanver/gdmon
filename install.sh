@@ -101,15 +101,39 @@ main() {
     trap 'exit 1' HUP INT TERM
 
     say "Downloading GDMon for $system $machine..."
-    fetch "$url/$name" "$temp/gdmon" && [ -s "$temp/gdmon" ] || fail "could not download $url/$name"
     fetch "$url/SHA256SUMS" "$temp/sums" && [ -s "$temp/sums" ] || fail "could not download $url/SHA256SUMS"
+    # Up to version 0.1.3, there was only the program for Macs, and no app.
+    app=
+    if [ $system = macos ] && grep -q "[ *]$name\.tar\.gz\$" "$temp/sums"; then
+        name=$name.tar.gz
+        app=$HOME/.gdmon/GDMon.app
+    fi
+    fetch "$url/$name" "$temp/file" && [ -s "$temp/file" ] || fail "could not download $url/$name"
     want=$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1; exit }' "$temp/sums")
     [ -n "$want" ] || fail "SHA256SUMS does not list $name."
-    [ "$(checksum "$temp/gdmon")" = "$want" ] || fail "the download is damaged (wrong checksum). Try again."
+    [ "$(checksum "$temp/file")" = "$want" ] || fail "the download is damaged (wrong checksum). Try again."
 
-    chmod 755 "$temp/gdmon"
-    version=$("$temp/gdmon" --version) || fail "the program does not start on this computer."
-    mv -f "$temp/gdmon" "$dir/gdmon" || fail "cannot write $dir/gdmon."
+    if [ -n "$app" ]; then
+        tar -xzf "$temp/file" -C "$temp" && [ -d "$temp/GDMon.app" ] || fail "cannot unpack the download."
+        program=$temp/GDMon.app/Contents/MacOS/gdmon
+    else
+        program=$temp/gdmon
+        mv "$temp/file" "$program" && chmod 755 "$program" || fail "cannot write to $dir."
+    fi
+    version=$("$program" --version) || fail "the program does not start on this computer."
+    if [ -n "$app" ]; then
+        # The app stays in one place, and gdmon is a link into it. So macOS knows it again
+        # after an update, and shows its name and icon in the settings.
+        (umask 077 && mkdir -p "$HOME/.gdmon") || fail "cannot create $HOME/.gdmon."
+        [ ! -e "$app" ] || mv "$app" "$temp/old.app" || fail "cannot replace $app."
+        mv "$temp/GDMon.app" "$app" || {
+            [ ! -e "$temp/old.app" ] || mv "$temp/old.app" "$app"
+            fail "cannot write $app."
+        }
+        program=$temp/gdmon
+        ln -s "$app/Contents/MacOS/gdmon" "$program" || fail "cannot write to $dir."
+    fi
+    mv -f "$program" "$dir/gdmon" || fail "cannot write $dir/gdmon."
     say "Installed $version in $dir/gdmon"
 
     case ":$PATH:" in

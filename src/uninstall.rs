@@ -18,6 +18,9 @@ const SAVED: [&str; 7] = ["accounts", "logs", "secret.key", "logins.lock", "toke
 const STATES: &str = "state";
 const RECOVERY: &str = "recovery";
 
+/// On a Mac, the program is in this app in ~/.gdmon, and what is in PATH is a link to it.
+const APP: &str = "GDMon.app";
+
 /// What removes the program if Homebrew installed it.
 const BREW: &str = "brew uninstall gdmon";
 
@@ -28,6 +31,8 @@ const CONNECTIONS: &str = "https://myaccount.google.com/connections";
 pub struct Found {
     home: PathBuf,
     program: PathBuf,
+    /// The app that the program is in, on a Mac.
+    app: Option<PathBuf>,
     /// Homebrew installed the program, and removes it. Only what is saved is for us.
     brew: bool,
     /// Where the installer added the program to PATH.
@@ -111,7 +116,9 @@ fn clear(home: &Path, wanted: &Wanted) -> Result<()> {
         for name in SAVED {
             delete(&home.join(name))?;
         }
-        let _ = fs::remove_dir(states).and_then(|()| fs::remove_dir(home));
+        // Both stay if something else is in them.
+        let _ = fs::remove_dir(states);
+        let _ = fs::remove_dir(home);
     }
     Ok(())
 }
@@ -152,6 +159,8 @@ pub fn look(home: &Path, program: Option<PathBuf>) -> Result<Found> {
         return Err(Error::fatal(format!("this GDMon was not installed with install.sh, so remove it the way you installed it. It is here:\n  {}", short(&this))));
     };
     nothing_runs(home)?;
+    let app = home.join(APP);
+    let app = (!brew && matches!((app.canonicalize(), this.canonicalize()), (Ok(app), Ok(this)) if this.starts_with(&app))).then_some(app);
     // What the installer leaves for a moment does not count as another program.
     let other = |path: &PathBuf| !path.file_name().is_some_and(|n| n.to_str().is_some_and(|n| n == ".DS_Store" || n.starts_with(".gdmon-") || n.starts_with("gdmon-old-")));
     let shared = !brew && inside(program.parent().unwrap_or(home))?.iter().any(|path| *path != program && other(path));
@@ -159,7 +168,7 @@ pub fn look(home: &Path, program: Option<PathBuf>) -> Result<Found> {
     let copies = states.iter().map(|state| count(&state.join(RECOVERY))).fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
     Ok(Found {
         path: if brew { Vec::new() } else { on_path(&program) },
-        brew, shared, copies, program,
+        brew, shared, copies, program, app,
         accounts: signed_in(home).unwrap_or_default(),
         saved: !states.is_empty() || SAVED.iter().any(|name| home.join(name).symlink_metadata().is_ok()),
         home: home.into(),
@@ -185,6 +194,9 @@ impl Found {
         } else {
             say("  This removes:");
             say(&format!("    Program   {}", short(&self.program)));
+            if let Some(app) = &self.app {
+                say(&format!("    App       {}", short(app)));
+            }
         }
         for file in self.path.iter().filter(|_| !self.shared) {
             say(&format!("    PATH      the GDMon entry in {}", short(Path::new(file))));
@@ -239,6 +251,10 @@ impl Found {
                 return Err(Error::fatal(format!("cannot remove {}: {e}\nNothing was changed.", short(&self.program))));
             }
             step(Ok(()), "Program");
+            if let Some(app) = &self.app {
+                step(delete(app), "App");
+                let _ = fs::remove_dir(&self.home); // unless something is saved in it
+            }
         }
         if !self.path.is_empty() {
             if self.shared {
@@ -294,7 +310,7 @@ mod tests {
 
     fn found(home: &Path) -> Found {
         let states = home.join("state");
-        Found { home: home.into(), program: home.join("bin/gdmon"), brew: false, path: vec!["/home/.zshrc".into()], shared: false,
+        Found { home: home.into(), program: home.join("bin/gdmon"), app: None, brew: false, path: vec!["/home/.zshrc".into()], shared: false,
                 accounts: vec!["a@x.com".into()], saved: states.exists(), copies: count(&states.join("a/recovery")) }
     }
 
@@ -368,6 +384,11 @@ mod tests {
         clear(home.path(), &Wanted { saved: true, copies: true }).unwrap();
         assert_eq!(files(home.path()), ["credentials.json"]);
         clear(&home.path().join("none"), &Wanted { saved: true, copies: true }).unwrap();
+        // Signed in, but never synced.
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("secret.key"), "x").unwrap();
+        clear(home.path(), &Wanted { saved: true, copies: true }).unwrap();
+        assert!(!home.path().exists());
     }
 
     #[cfg(unix)]
@@ -397,6 +418,28 @@ mod tests {
             assert!(error.contains("still syncing a folder:\n") && error.contains("f\nStop it"), "{error}");
         }
         assert!(files(home.path()).len() > 9, "nothing was removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_app_goes_with_the_program() {
+        for saved in [true, false] {
+            let home = if saved { home() } else { tempfile::tempdir().unwrap() };
+            let bin = tempfile::tempdir().unwrap();
+            let (app, program) = (home.path().join(APP), bin.path().join("gdmon"));
+            fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            fs::write(app.join("Contents/MacOS/gdmon"), "x").unwrap();
+            std::os::unix::fs::symlink(app.join("Contents/MacOS/gdmon"), &program).unwrap();
+            let before = files(home.path()).len();
+            let found = Found { program: program.clone(), app: Some(app.clone()), path: Vec::new(), ..found(home.path()) };
+            assert!(answer(&found, &[&[Key::Enter]]).1.contains("App  "));
+            let said = RefCell::new(String::new());
+            assert!(found.remove(&Wanted::default(), false, &|line| said.borrow_mut().push_str(&format!("{line}\n"))).unwrap());
+            assert!(said.into_inner().starts_with("✓ Program removed\n✓ App removed\n"));
+            assert!(program.symlink_metadata().is_err() && !app.exists());
+            assert_eq!(home.path().exists(), saved, "an empty ~/.gdmon goes too");
+            assert!(!saved || files(home.path()).len() == before - 1, "what is saved stays");
+        }
     }
 
     #[test]

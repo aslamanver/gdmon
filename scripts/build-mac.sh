@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds GDMon for Macs with an Apple chip (arm64) and with an Intel processor (x64). They
-# are put in target/mac. Needs Apple's command line tools: xcode-select --install
+# Builds GDMon.app for Macs with an Apple chip (arm64) and with an Intel processor (x64), and
+# packs each for a release. They are put in target/mac. Needs Apple's command line tools: xcode-select --install
 set -e
 cd "$(dirname "$0")/.."
 targets="aarch64-apple-darwin x86_64-apple-darwin"
@@ -18,9 +18,12 @@ mkdir -p target/mac
 for target in $targets; do
     cargo build --release --locked --bin gdmon --target $target
 done
-# macOS may refuse to start a program that was copied over an older one.
-rm -f target/mac/gdmon-macos-*
-cp target/aarch64-apple-darwin/release/gdmon target/mac/gdmon-macos-arm64
-cp target/x86_64-apple-darwin/release/gdmon target/mac/gdmon-macos-x64
-scripts/sign-mac.sh target/mac/gdmon-macos-* || echo "They work on this Mac, but cannot be released without the signature."
+rm -rf target/mac/*
+scripts/app-mac.sh target/aarch64-apple-darwin/release/gdmon target/mac/arm64
+scripts/app-mac.sh target/x86_64-apple-darwin/release/gdmon target/mac/x64
+scripts/sign-mac.sh target/mac/*/GDMon.app || echo "They work on this Mac, but cannot be released without the signature."
+for cpu in arm64 x64; do
+    # Without the Mac's extra files, which would break the signature.
+    COPYFILE_DISABLE=1 tar -czf target/mac/gdmon-macos-$cpu.tar.gz -C target/mac/$cpu GDMon.app
+done
 ls -l target/mac

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Signs Mac programs with the Apple certificate of the team below, or checks that they are:
+# Signs GDMon.app with the Apple certificate of the team below, or checks that it is signed.
+# It also works for a program alone:
 #
 #   scripts/sign-mac.sh FILE...
 #   scripts/sign-mac.sh --check FILE...

@@ -79,13 +79,21 @@ case ${1:-} in
     ;;
 --release)
     check
-    for name in linux-arm64 linux-x64 macos-arm64 macos-x64 windows-x64.exe; do
+    unpacked=$(mktemp -d)
+    trap 'rm -rf "$unpacked"' EXIT
+    for name in linux-arm64 linux-x64 macos-arm64.tar.gz macos-x64.tar.gz windows-x64.exe; do
         file=target/dist/gdmon-$name
         [ -f "$file" ] || stop "$file is missing."
+        case $name in
+            macos-*)
+                mkdir "$unpacked/$name"
+                tar -xzf "$file" -C "$unpacked/$name"
+                scripts/sign-mac.sh --check "$unpacked/$name/GDMon.app" || stop "scripts/build-mac.sh has to sign the Mac app first."
+                file=$unpacked/$name/GDMon.app/Contents/MacOS/gdmon ;;
+        esac
         # The program holds its version, so an old file is noticed.
         grep -qaF "$version" "$file" || stop "$file is not version $version. Build it again."
     done
-    scripts/sign-mac.sh --check target/dist/gdmon-macos-* || stop "sign the Mac programs first: scripts/sign-mac.sh target/dist/gdmon-macos-*"
     ask "Release $tag from target/dist for everyone?"
     wait_for_tests
     (cd target/dist && shasum -a 256 gdmon-* > SHA256SUMS)

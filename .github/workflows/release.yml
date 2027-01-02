@@ -51,8 +51,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64, on: macos-26, target: aarch64-apple-darwin }
-          - { name: macos-x64, on: macos-26-intel, target: x86_64-apple-darwin }
+          - { name: macos-arm64.tar.gz, on: macos-26, target: aarch64-apple-darwin }
+          - { name: macos-x64.tar.gz, on: macos-26-intel, target: x86_64-apple-darwin }
           - { name: linux-arm64, on: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
           - { name: linux-x64, on: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { name: windows-x64.exe, on: windows-2025, target: x86_64-pc-windows-msvc, options: --config .cargo/windows.toml }
@@ -125,8 +125,11 @@ jobs:
         run: |
           rm -f credentials.json
           mkdir out
-          case $FILE in *.exe) end=.exe ;; *) end= ;; esac
-          cp "target/$TARGET/release/gdmon$end" "out/$FILE"
+          case $FILE in
+            *.tar.gz) scripts/app-mac.sh "target/$TARGET/release/gdmon" app ;; # packed below
+            *.exe) cp "target/$TARGET/release/gdmon.exe" "out/$FILE" ;;
+            *) cp "target/$TARGET/release/gdmon" "out/$FILE" ;;
+          esac
           if [ "$RUNNER_OS" = Linux ] && readelf -l "out/$FILE" | grep INTERP; then
             echo "::error::The program needs other files. It must run on every Linux."; exit 1
           fi
@@ -146,7 +149,12 @@ jobs:
           security import "$file" -P "$CERTIFICATE_PASSWORD" -f pkcs12 -T /usr/bin/codesign -k "$keychain" > /dev/null
           security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain"
-          scripts/sign-mac.sh "out/$FILE"
+          scripts/sign-mac.sh app/GDMon.app
+
+      - name: Pack the app
+        if: runner.os == 'macOS'
+        # Without the Mac's extra files, which would break the signature.
+        run: COPYFILE_DISABLE=1 tar -czf "out/$FILE" -C app GDMon.app
 
       # The real installer, with this program in place of the newest release.
       - name: Install it
@@ -168,6 +176,10 @@ jobs:
           fi
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "$("$program" --version | tr -d '\r')" = "gdmon $version" ]
+          if [ "$RUNNER_OS" = macOS ]; then
+            [ "$(readlink "$program")" = "$HOME/.gdmon/GDMon.app/Contents/MacOS/gdmon" ]
+            [ "$RELEASE" = false ] || scripts/sign-mac.sh --check "$HOME/.gdmon/GDMon.app"
+          fi
 
       - name: Hand over the program
         if: env.RELEASE == 'true'
@@ -231,13 +243,17 @@ jobs:
           git clone -q --depth 1 git@github.com:aslamanver/homebrew-tap.git tap
           cd tap
 
-          sed -i "s/^  version \".*\"/  version \"${GITHUB_REF_NAME#v}\"/" Formula/gdmon.rb
-          for name in macos-arm64 macos-x64 linux-arm64 linux-x64; do
-            sum=$(awk -v name="gdmon-$name" '{ sub(/^\*/, "", $2) } $2 == name { print $1 }' ../SHA256SUMS)
-            # It is on the line after the address.
-            sed -i "/gdmon-$name\"/{n;s/sha256 \".*\"/sha256 \"$sum\"/}" Formula/gdmon.rb
-            [ -n "$sum" ] && grep -q "sha256 \"$sum\"" Formula/gdmon.rb
-          done
+          # The formula is packaging/gdmon.rb of this version, with the version and the sums filled in.
+          gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/packaging/gdmon.rb?ref=$GITHUB_REF_NAME" > ../gdmon.rb
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            NR == FNR { sub(/^\*/, "", $2); sum[$2] = $1; next }
+            !started && /^#/ { next }
+            { started = 1; sub(/"VERSION"/, "\"" version "\"") }
+            $1 == "url" { file = $2; gsub(/.*\/|"/, "", file) }
+            /"SHA256"/ { if (sum[file] == "") exit 1; sub(/"SHA256"/, "\"" sum[file] "\"") }
+            { print }
+          ' ../SHA256SUMS ../gdmon.rb > Formula/gdmon.rb
+          [ "$(grep -cE 'sha256 "[0-9a-f]{64}"' Formula/gdmon.rb)" -eq 4 ]
           if git diff --quiet; then
             echo "Homebrew already has $GITHUB_REF_NAME."; exit 0
           fi
